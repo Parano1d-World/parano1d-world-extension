@@ -3,6 +3,9 @@
 // (lib/core/vault.js, kept identical by a test). Website wallets can also be linked as public addresses.
 // Balances, tokens, markets and the chain come from the Parano1d World node; the NOID price from its feed.
 // Builds all DOM with createElement/textContent — no HTML strings from data.
+import { safeLabel } from './lib/core/token-safety.js';
+import { startI18n } from './i18n.js';
+startI18n(); // Spanish / Chinese when the browser uses them (iOS 250 parity)
 import { shortAddr, formatMicro } from './common.js';
 import { SITE, SITE_TRADES } from './config.js';
 import * as V from './lib/core/vault.js';
@@ -14,21 +17,27 @@ document.body.classList.toggle('full', full); document.body.classList.toggle('pa
 const $ = id => document.getElementById(id);
 const h = (tag, props = {}, ...kids) => { const n = document.createElement(tag); for (const [k, v] of Object.entries(props)) { if (k === 'class') n.className = v; else if (k.startsWith('on')) n[k] = v; else if (v !== null && v !== undefined && v !== false) n.setAttribute(k, v === true ? '' : v); } for (const c of kids.flat(9)) if (c !== null && c !== undefined && c !== false) n.append(c); return n; };
 const ROLE = { main: 'Main', game: 'Game wallet', other: 'Wallet' };
-let st = { site: null, accounts: [], active: null }, vaultWallets = [], view = 'wallet', tab = 'tokens', sendState = null;
+let st = { site: null, accounts: [], active: null }, vaultWallets = [], kpState = { on: false, every: false }, view = 'wallet', tab = 'tokens', sendState = null;
 const base = () => st.site || SITE;
-const api = async path => { const r = await fetch(base() + path, { credentials: 'omit', cache: 'no-store', headers: { accept: 'application/json' } }); const j = await r.json().catch(() => null); if (!r.ok || !j?.ok) throw new Error(String(j?.error || `HTTP ${r.status}`).slice(0, 140)); return j; };
+// Parano1d mode (same list as the website and the phone apps): our node only. Routes answered from another site, new
+// artwork lookups (their file names say what a wallet holds) and usage counts are refused before any request, and the
+// site is told not to fall back to a backup source.
+const PARANOID_REFUSED = /^\/api\/(address|activity|transaction|network|ecosystem|price\/backup|chat\/[a-z]+|nft\/(?:meta|image)|count)(\?|$)/;
+const api = async path => { if (paranoidOn() && PARANOID_REFUSED.test(path)) throw new Error('Parano1d mode is on: this lookup would go to another site, so it was not sent.');
+  const r = await fetch(base() + path, { redirect: 'error', credentials: 'omit', cache: 'no-store', headers: { accept: 'application/json', ...(paranoidOn() ? { 'x-p1w-paranoid': 'on' } : {}) } }); const j = await r.json().catch(() => null); if (!r.ok || !j?.ok) throw new Error(String(j?.error || `HTTP ${r.status}`).slice(0, 140)); return j; };
 const open = url => chrome.tabs.create({ url });
 const MICRO = 1_000_000n;
 
 $('expand').onclick = () => open(chrome.runtime.getURL('popup.html?view=full'));
 if (full) $('expand').hidden = true;
 
-// ---- Appearance: System / Dark / Light / Cyber / Parano1d World (same choices as the website) ----
+// ---- Appearance: System / Light / Dark / Terminal / Parano1d World / Cyber (same choices and order as the website and iOS) ----
 const mq = window.matchMedia('(prefers-color-scheme: light)');
 const choice = () => { try { return localStorage.getItem('p1w-theme') || 'system'; } catch { return 'system'; } };
 const paranoidOn = () => { try { return localStorage.getItem('p1w-paranoid') === 'on'; } catch { return false; } };
 function applyTheme(c = choice()) {
-  const r = document.documentElement, mode = (c === 'cyber' || c === 'world') ? c : (c === 'dark' || (c === 'system' && !mq.matches)) ? 'dark' : 'light';
+  const r = document.documentElement, mode = (c === 'cyber' || c === 'world') ? c : (c === 'dark' || c === 'terminal' || (c === 'system' && !mq.matches)) ? 'dark' : 'light';
+  if (c === 'terminal') r.dataset.look = 'terminal'; else delete r.dataset.look;
   r.dataset.theme = mode; r.dataset.themeChoice = c; if (mode === 'cyber' || mode === 'world') r.dataset.mono = ''; else delete r.dataset.mono; if (paranoidOn()) r.dataset.paranoid = 'on'; else delete r.dataset.paranoid;
   document.querySelectorAll('[data-theme-choice]').forEach(b => b.setAttribute('aria-checked', String(b.dataset.themeChoice === c)));
   document.querySelectorAll('#paranoid,#set-paranoid').forEach(b => b.setAttribute('aria-checked', String(paranoidOn())));
@@ -95,8 +104,9 @@ function accounts() {
   return out;
 }
 async function load() {
-  st = { site: null, accounts: [], active: null, ...(await chrome.storage.local.get(['site', 'accounts', 'active'])) };
+  st = { site: null, accounts: [], active: null, ...(await chrome.storage.local.get(['site', 'accounts', 'active', 'alerts'])) };
   try { vaultWallets = await V.wallets(); } catch { vaultWallets = []; }
+  try { kpState = await V.keyPassphrase(); } catch { kpState = { on: false, every: false }; }
   await adoptSiteAppearance(); render();
 }
 
@@ -204,11 +214,36 @@ function viewBackup(hex, name, keyIdText = '') {
     keyIdText ? h('p', { class: 'help' }, 'Key ID ' + keyIdText) : null, t, h('div', { class: 'row' }, h('button', { class: 'primary', onclick: () => { clearInterval(timer); closeSheet(); } }, 'Hide key now')));
 }
 function fileFlow() {
+  const kpF = field('w-ikp', 'Key passphrase (if the backup has one)', { type: 'password', autocomplete: 'off' }); kpF.hidden = true;
   const file = h('input', { type: 'file', id: 'w-file', accept: 'application/json,.json' }), go_ = h('button', { class: 'primary', type: 'submit' }, 'Restore');
   sheet('Restore backup file', h('form', { novalidate: true, onsubmit: e => { e.preventDefault(); busy(go_, async () => {
     const f = file.files[0]; if (!f || f.size > 200000) throw new Error('Choose your Parano1d World backup file.');
-    await V.importFile(await f.text(), $('w-pw').value); $('w-pw').value = ''; await load(); closeSheet(); }); } },
-    h('div', { class: 'field' }, h('label', { for: 'w-file' }, 'Backup file (from the website or this extension)'), file), field('w-pw', 'Device password the backup was made with', { type: 'password' }), errBox(), h('div', { class: 'row' }, go_)));
+    const kv_ = kpF.hidden ? null : $('w-ikp').value;
+    try { await V.importFile(await f.text(), $('w-pw').value, kv_); } catch (x) { if (x.code === V.KP_NEEDED) kpF.hidden = false; throw x; } finally { $('w-ikp').value = ''; }
+    $('w-pw').value = ''; await load(); closeSheet(); }); } },
+    h('div', { class: 'field' }, h('label', { for: 'w-file' }, 'Backup file (from the website or this extension)'), file), field('w-pw', 'Device password the backup was made with', { type: 'password' }), kpF, errBox(), h('div', { class: 'row' }, go_)));
+}
+/** Key passphrase (iOS 68 parity): turn on, change, turn off, every approval, forgotten. */
+function kpSheet(kind) {
+  const T = { on: 'Turn on the key passphrase', change: 'Change the key passphrase', off: 'Turn off the key passphrase', 'every-on': 'Ask before every approval', 'every-off': 'Stop asking before every approval', forgot: 'Forgot the key passphrase' }[kind];
+  const needPw = ['on', 'change', 'off', 'forgot'].includes(kind), needCur = ['change', 'off', 'every-on', 'every-off'].includes(kind), needNew = ['on', 'change'].includes(kind);
+  const go_ = h('button', { class: kind === 'off' || kind === 'forgot' ? 'primary danger' : 'primary', type: 'submit' }, kind === 'forgot' ? 'Remove this copy' : kind.startsWith('every') || kind === 'off' ? (kind === 'every-on' ? 'Turn on' : 'Turn off') : 'Save');
+  const every = h('input', { type: 'checkbox', id: 'kp-every' }), sure = h('input', { type: 'checkbox', id: 'kp-sure' });
+  const note = kind === 'forgot' ? 'This removes this device\'s sealed copy. You then restore the wallet from its master key (only the same wallet). Have your master key ready.' : kind === 'on' ? 'Typed at every unlock (about 3 seconds while it opens). Never stored; Parano1d World can\'t recover it.' : '';
+  sheet(T, note ? h('p', { class: kind === 'forgot' ? 'warn' : 'muted' }, note) : null, h('form', { novalidate: true, onsubmit: e => { e.preventDefault(); busy(go_, async () => {
+    const v = id => $(id)?.value ?? '', pw = v('kp-pw'), cur = v('kp-cur'), nw = v('kp-new'), nw2 = v('kp-new2'); document.querySelectorAll('#sheet input[type=password]').forEach(i => { i.value = ''; });
+    if (needNew) { const p = V.keyPassphraseProblem(nw); if (p) throw new Error(p); if (nw !== nw2) throw new Error('The two key passphrases are different.'); if (nw === pw) throw new Error('Use a key passphrase that is different from your password.'); }
+    if (kind === 'forgot' && !sure.checked) throw new Error('Tick the box once your master key is written down.');
+    if (kind === 'on') await V.setKeyPassphrase({ password: pw, passphrase: nw, every: every.checked });
+    else if (kind === 'change') await V.setKeyPassphrase({ password: pw, current: cur, passphrase: nw, every: kpState.every });
+    else if (kind === 'off') await V.removeKeyPassphrase({ password: pw, passphrase: cur });
+    else if (kind === 'forgot') await V.forgetKeyPassphrase(pw);
+    else await V.setKeyPassphraseEvery(kind === 'every-on', cur);
+    await load(); closeSheet(); render(); }); } },
+    needPw ? field('kp-pw', 'Device password', { type: 'password', autocomplete: 'current-password' }) : null, needCur ? field('kp-cur', kind === 'change' ? 'Current key passphrase' : 'Key passphrase', { type: 'password', autocomplete: 'off' }) : null,
+    needNew ? field('kp-new', 'New key passphrase (10 characters or more)', { type: 'password', autocomplete: 'new-password' }) : null, needNew ? field('kp-new2', 'The same key passphrase again', { type: 'password', autocomplete: 'new-password' }) : null,
+    kind === 'on' ? h('label', { class: 'check' }, every, ' Also ask before every approval') : null, kind === 'forgot' ? h('label', { class: 'check' }, sure, ' I have my master key written down.') : null,
+    errBox(), h('div', { class: 'row' }, go_)));
 }
 function passwordSheet(title, label, run) {
   const go_ = h('button', { class: 'primary', type: 'submit' }, label);
@@ -220,19 +255,21 @@ function unlockSheet() {
   const go_ = h('button', { class: 'primary', type: 'submit' }, 'Unlock');
   let mode = 'password';
   const pinF = h('div', { class: 'field' }, h('label', { for: 'w-upin' }, 'Wallet PIN')), pwF = field('w-pw', 'Device password', { type: 'password', autocomplete: 'current-password' });
+  const kpF = field('w-ukp', 'Key passphrase', { type: 'password', autocomplete: 'off' }); kpF.hidden = true;
   const swap = h('button', { class: 'link', type: 'button', onclick: () => setMode('password') }, 'Use password instead');
-  const setMode = m => { mode = m; pinF.hidden = swap.hidden = m !== 'pin'; pwF.hidden = m === 'pin'; ($(m === 'pin' ? 'w-upin' : 'w-pw'))?.focus(); };
+  const setMode = m => { mode = m; pinF.hidden = swap.hidden = m !== 'pin'; pwF.hidden = m === 'pin'; go_.hidden = m === 'pin' && kpF.hidden; /* a PIN unlocks on its last digit, no button (unless the key passphrase is asked too) */ ($(m === 'pin' ? 'w-upin' : 'w-pw'))?.focus(); };
   sheet('Unlock wallet', h('form', { novalidate: true, onsubmit: e => { e.preventDefault(); busy(go_, async () => {
-    const f = $(mode === 'pin' ? 'w-upin' : 'w-pw'), v = f.value; f.value = '';
-    try { mode === 'pin' ? await V.unlockWithPin(v) : await V.unlock(v); } catch (x) { if (mode === 'pin' && !(await V.hasQuickUnlock())) setMode('password'); throw x; }
-    closeSheet(); render(); }); } }, pinF, swap, pwF, errBox(), h('div', { class: 'row' }, go_)));
-  V.pinDigits().then(n => { const p = pinEntry({ id: 'w-upin', digits: n, label: 'Wallet PIN' }); pinF.append(p.root); });
+    const f = $(mode === 'pin' ? 'w-upin' : 'w-pw'), v = f.value; f.value = ''; const kv_ = kpF.hidden ? null : $('w-ukp').value; $('w-ukp').value = '';
+    try { mode === 'pin' ? await V.unlockWithPin(v, kv_) : await V.unlock(v, kv_); } catch (x) { if (x.code === V.KP_NEEDED) { kpF.hidden = false; go_.hidden = false; } if (mode === 'pin' && !(await V.hasQuickUnlock())) setMode('password'); throw x; }
+    closeSheet(); render(); }); } }, pinF, swap, pwF, kpF, errBox(), h('div', { class: 'row' }, go_)));
+  V.keyPassphrase().then(k => { if (k.on) { kpF.hidden = false; go_.hidden = false; } }).catch(() => {});
+  V.pinDigits().then(n => { const p = pinEntry({ id: 'w-upin', digits: n, label: 'Wallet PIN' }); pinF.append(p.root); p.input.addEventListener('input', () => { if (mode === 'pin' && !go_.disabled && kpF.hidden && p.input.value.length === n) p.input.form?.requestSubmit(); }); });
   setMode('password'); V.hasQuickUnlock().then(q => q && setMode('pin'));
 }
 
 // ---- onboarding ----
 function onboarding() {
-  // The iPhone app's welcome, sized for the side panel.
+  // The iPhone app's welcome (plans/wallet-onboarding-design-ios.md §1), sized for the side panel.
   return h('section', { class: 'card onboard welcome' }, h('img', { class: 'wlogo', src: 'icons/world-logo.png', alt: 'Parano1d World', width: 140, height: 140 }),
     h('h2', { class: 'whead' }, 'Your world.', h('br'), 'Your wallet.'),
     h('p', { class: 'muted' }, 'Create your Parano1d wallet or bring back an existing one. Your master key stays on this device.'),
@@ -282,10 +319,10 @@ const meta = hash => { if (!/^[a-f0-9]{64}$/.test(hash || '')) return Promise.re
 const exact = m => (m == null || !/^\d{1,30}$/.test(String(m)) ? null : formatMicro(String(m)));
 function artBox(hash, label, cls = 'art') {
   const box = paint(h('div', { class: cls, 'aria-hidden': 'true' }, label), hash || label, 62);
-  if (artOn) meta(hash).then(m => { if (!m?.image?.hash) return; const img = h('img', { alt: '', loading: 'lazy', decoding: 'async', src: `${base()}/api/nft/image?h=${m.image.hash}&w=${m.image.width}&ht=${m.image.height}&b=${m.image.bytes}` }); img.onerror = () => img.remove(); box.replaceChildren(img); });
+  if (artOn && !paranoidOn()) meta(hash).then(m => { if (!m?.image?.hash) return; const img = h('img', { alt: '', loading: 'lazy', decoding: 'async', src: `${base()}/api/nft/image?h=${m.image.hash}&w=${m.image.width}&ht=${m.image.height}&b=${m.image.bytes}` }); img.onerror = () => img.remove(); box.replaceChildren(img); });
   return box;
 }
-function nameEl(tag, hash, fallback) { const e = h(tag, {}, fallback); meta(hash).then(m => { if (m?.name) e.textContent = m.name; }); return e; }
+function nameEl(tag, hash, fallback) { const e = h(tag, {}, fallback); meta(hash).then(m => { if (m?.name) e.textContent = safeLabel(m.name); }); return e; } // fake-NOID and hidden-character marks, as on the website and phones
 const openNft = x => open(`${base()}/#NFTs/${x.collectionId}/${x.serial}`);
 async function tokensTab(a, body, only) {
   artOn = (await chrome.storage.local.get('artwork')).artwork !== 'off';
@@ -335,6 +372,18 @@ async function tokensTab(a, body, only) {
   }).catch(e => { if (saved?.r?.assets) body.prepend(h('p', { class: 'warn' }, 'Refresh failed: ' + e.message + '. Showing the last saved inventory.')); else body.replaceChildren(h('p', { class: 'empty' }, 'Tokens and NFTs unavailable: ' + e.message)); });
 }
 let histFor = null, histShown = 5;
+// In-extension proof check (owner request 7 Dec 2026): the same block headers from our node and the public Parano1d
+// node, their proof of work and links, and the payment inside the block's transaction root, all checked here.
+async function proofCheck(txid, out, b) {
+  b.disabled = true; out.className = 'help'; out.textContent = 'Checking…';
+  const rpc = async (src, method, params) => { const r = await fetch(base() + '/api/chain-rpc', { redirect: 'error', method: 'POST', credentials: 'omit', cache: 'no-store', headers: { 'content-type': 'application/json', ...(src === 'public' ? { 'x-p1w-source': 'public' } : {}) }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'paranoid_' + method, params }) });
+    const j = await r.json(); if (j.error) throw new Error(j.error.message || 'error'); return j.result; };
+  try {
+    const { checkPayment } = await import('./lib/core/chain-proof.js');
+    const r = await checkPayment(txid, { read: rpc, txidsOf: async ht => ((await api('/api/explorer/block?id=' + ht)).transactions || []).map(x => x.txid) });
+    out.className = r.ok ? 'help pos' : 'help'; out.textContent = r.ok ? `Checked in this extension · ${r.confirmations} block${r.confirmations === 1 ? '' : 's'} on top; same headers from our node and the public node.` : 'Not checked: ' + r.reason;
+  } catch { out.textContent = 'Not checked: the sources could not be reached right now.'; } finally { b.disabled = false; }
+}
 function fillActivity(a, body) {
   if (!body || tab !== 'activity') return; body.replaceChildren();
   const rows = a._history; if (!rows) { body.append(h('div', { class: 'skel' }), h('div', { class: 'skel' })); return; }
@@ -344,10 +393,14 @@ function fillActivity(a, body) {
   const shownRows = rows.slice(0, histShown), older = rows.length - shownRows.length;
   for (const r of shownRows) {
     const net = BigInt(r.receivedMicro || 0) - BigInt(r.spentMicro || 0), inn = net >= 0n;
+    // A send shows what was sent; the network fee goes on its own line (iOS 41 #28). Only when the node reported the fee.
+    const fee = !inn && !r.coinbase && Number.isSafeInteger(r.feeMicro) && r.feeMicro >= 0 && BigInt(r.feeMicro) <= -net ? BigInt(r.feeMicro) : null, shown = inn ? net : fee !== null ? -net - fee : -net;
     body.append(h('button', { class: 'txrow', type: 'button', onclick: () => open(`${base()}/#Explorer/tx/${r.txid}`) },
       h('span', { class: 'txic ' + (inn ? 'in' : 'out'), 'aria-hidden': 'true' }, svgPath(inn ? ICONS.receive : ICONS.send)),
       h('div', { class: 'mid' }, h('b', {}, r.coinbase ? 'Mining reward' : inn ? 'Received' : 'Sent'), h('span', { class: 'mono' }, `Block #${Number(r.height).toLocaleString()} · ${r.confirmations >= 18 ? 'final' : (r.confirmations ?? 0) + '/18'}`)),
-      h('div', { class: 'right' }, h('b', { class: inn ? 'pos' : 'neg' }, (inn ? '+' : '−') + formatMicro((inn ? net : -net).toString()) + ' NOID'), h('span', {}, r.txid.slice(0, 8) + '…'))));
+      h('div', { class: 'right' }, h('b', { class: inn ? 'pos' : 'neg' }, (inn ? '+' : '−') + formatMicro(shown.toString()) + ' NOID'), h('span', {}, inn ? r.txid.slice(0, 8) + '…' : fee !== null ? 'fee ' + formatMicro(fee.toString()) : 'with fee'))));
+    if (!inn && !r.coinbase && !paranoidOn()) { const out = h('span', { class: 'help', role: 'status' }), b = h('button', { class: 'link', type: 'button', onclick: () => proofCheck(r.txid, out, b) }, 'Check in this extension');
+      body.append(h('div', { class: 'txcheck' }, b, out)); }
   }  if (older > 0) body.append(h('button', { class: 'more', type: 'button', id: 'tx-more', onclick: () => { histShown += 20; fillActivity(a, body); } }, `Show more · ${older.toLocaleString()} older`));
 }
 function receiveTab(a, body) {
@@ -373,7 +426,9 @@ function sendTab(a, body) {
       if (t === a.address) { err.textContent = 'That is this wallet\'s own address.'; return; }
       if (a.source !== 'vault') { open(`${base()}/#Send?to=${encodeURIComponent(t)}&amount=${encodeURIComponent(m)}`); return; }
       sendState = { to: t, amount: m, review: true }; render();
-    } }, a.source === 'vault' ? 'Review payment' : 'Review in wallet')));
+    } }, a.source === 'vault' ? 'Review payment' : 'Review in wallet')),
+    h('div', { class: 'gate', role: 'note' }, h('b', {}, 'Combine coins. '), 'Many small payments make later payments cost more. Merge them into one coin in this same wallet for one network fee; nothing leaves your wallet. It is signed in your website wallet.'),
+    h('button', { class: 'linkbtn', id: 'combine', onclick: () => open(`${base()}/#Send?combine=1&from=${encodeURIComponent(a.address)}`) }, 'Combine coins in website wallet →'));
 }
 // iOS-style recipient checks: lookalike of a known address (blocked until the last 5 are retyped), a first payment
 // to an address not in this extension, and a payment over a quarter of the balance.
@@ -402,6 +457,15 @@ function sendReview(a, body) {
     h('div', { class: 'row' }, h('button', { class: 'primary', id: 'send-site', onclick: () => open(`${base()}/#Send?to=${encodeURIComponent(to)}&amount=${encodeURIComponent(amount)}`) }, 'Sign & send in website wallet')),
     h('button', { class: 'linkbtn', onclick: () => { sendState = { to, amount }; render(); } }, '← Edit'));
 }
+// Large-payment pause for trades approved in this extension (off by default; NOID payments are signed in the website
+// wallet, which has its own setting). On: 1000 NOID or more, fee included, waits 10 s with Cancel before signing.
+function largePayButton() {
+  const b = h('button', { class: 'ghost', type: 'button', 'aria-pressed': 'false' }, 'Pause large trades: off');
+  chrome.storage.local.get('largePay').then(r => { const on = r.largePay?.on === true; b.setAttribute('aria-pressed', String(on)); b.textContent = on ? 'Pause large trades: on (1000+ NOID)' : 'Pause large trades: off'; });
+  b.onclick = async () => { const on = b.getAttribute('aria-pressed') !== 'true'; await chrome.storage.local.set({ largePay: { on, noid: '1000' } });
+    b.setAttribute('aria-pressed', String(on)); b.textContent = on ? 'Pause large trades: on (1000+ NOID)' : 'Pause large trades: off'; };
+  return b;
+}
 function walletView() {
   const list = accounts();
   if (!list.length) return [onboarding()];
@@ -412,6 +476,7 @@ function walletView() {
   const out = [hero(a), h('section', { class: 'card list' }, ['tokens', 'nfts', 'activity'].includes(tab) ? seg : h('div', { class: 'label' }, tab === 'send' ? 'Send NOID' : 'Receive'), body)];
   const actions = h('section', { class: 'row tools' },
     h('button', { class: 'ghost', onclick: () => open(base() + '/#Wallet') }, 'Open website wallet'),
+    largePayButton(),
     st.site ? h('button', { class: 'ghost', id: 'relink', onclick: () => open(st.site + '/#ExtensionLink') }, 'Relink') : null,
     st.site ? h('button', { class: 'ghost', id: 'unlink', onclick: async () => { const all = await chrome.storage.local.get(null); await chrome.storage.local.remove(['site', 'accounts', 'active', 'linkedAt', 'appearance', 'appearanceSeen', ...Object.keys(all).filter(k => k.startsWith('holdings:'))]); load(); } }, 'Unlink') : null);
   if (full) return [h('div', { class: 'side' }, accountList(list, a), actions), h('div', { class: 'main' }, ...out)];
@@ -480,6 +545,7 @@ const SI = { // outline icons (24-unit grid, paths only)
   download: ['M12 4v11', 'm7.5 10.5 4.5 4.5 4.5-4.5', 'M5 19.5h14'], plus: ['M12 5v14', 'M5 12h14'], file: ['M6 3.5h8.5L18.5 7.5v13H6z', 'M14.5 3.5v4h4'],
   trash: ['M4.5 7h15', 'M9.5 7V4.5h5V7', 'M6.5 7l1 13h9l1-13'], link: ['M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1.2 1.2', 'M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1.2-1.2'],
   globe: ['M12 3.5a8.5 8.5 0 1 1 0 17 8.5 8.5 0 0 1 0-17z', 'M3.5 12h17', 'M12 3.5c2.4 2.4 3.5 5.2 3.5 8.5s-1.1 6.1-3.5 8.5c-2.4-2.4-3.5-5.2-3.5-8.5S9.6 5.9 12 3.5z'],
+  bell: ['M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15z', 'M10 20.5a2 2 0 0 0 4 0'],
   mail: ['M3.5 5.5h17v13h-17z', 'm4 7 8 6 8-6'], monitor: ['M3.5 4.5h17V16h-17z', 'M8.5 20h7M12 16v4'], moon: 'M19.5 14.5A8 8 0 0 1 9.5 4.5a8 8 0 1 0 10 10z',
   sun: ['M12 8a4 4 0 1 1 0 8 4 4 0 0 1 0-8z', 'M12 2.8v2M12 19.2v2M2.8 12h2M19.2 12h2M5.5 5.5l1.4 1.4M17.1 17.1l1.4 1.4M5.5 18.5l1.4-1.4M17.1 6.9l1.4-1.4'],
   grid: 'M4 4h4v4H4zM10 4h4v4h-4zM16 4h4v4h-4zM4 10h4v4H4zM16 10h4v4h-4zM4 16h4v4H4zM10 16h4v4h-4zM16 16h4v4h-4z',
@@ -522,7 +588,9 @@ function settingsView() {
   if (page === 'sites') return [...head, connectedSites()];
   if (page === 'network') return [...head, ...sSec('Privacy', sRow('paranoid', 'Parano1d mode', 'Switch it at the top of Settings. On: only our node is used, no backup sites for prices or lookups.')),
     ...sSec('Website wallet', sRow('link', st.site ? 'Linked to ' + new URL(st.site).host : 'Not linked', st.site ? `${st.accounts.length} public address${st.accounts.length === 1 ? '' : 'es'}. Linking sends this extension public addresses only.` : 'Linking sends this extension public addresses only.',
-      h('button', { class: 'mini', onclick: () => open(base() + '/#ExtensionLink') }, st.site ? 'Relink' : 'Link')))];
+      h('button', { class: 'mini', onclick: () => open(base() + '/#ExtensionLink') }, st.site ? 'Relink' : 'Link'))),
+    ...sSec('Market order alerts', sRow('bell', st.alerts?.token ? (st.alerts.needs ? `${st.alerts.needs} order${st.alerts.needs === 1 ? '' : 's'} need you` : 'On · nothing needs you') : 'Off', st.alerts?.token ? 'New orders, replies, shipping and delivery. Checked every 5 minutes with a read-only key.' : 'Turn on from the market account page on the website: Send alerts to the Chrome extension.',
+      st.alerts?.token ? h('span', { class: 'st-ctl' }, h('button', { class: 'mini', onclick: () => open(base() + '/#Stores/orders') }, 'Orders'), h('button', { class: 'mini', onclick: () => chrome.runtime.sendMessage({ type: 'p1w-alerts-off' }, () => { st.alerts = null; render(); }) }, 'Turn off')) : h('button', { class: 'mini', onclick: () => open(base() + '/#Stores/account') }, 'Set up')))];
   if (page === 'about') return [...head, ...sSec('This build', sRow('info', 'Version', 'v' + chrome.runtime.getManifest().version + ' · data from the Parano1d World node')),
     ...sSec('Help', sLink('mail', 'Contact support', 'Never send your master key, password or PIN, including to support.', () => open('mailto:support@koajent.com')), sLink('shield', 'Privacy policy', 'What the extension stores and sends', () => open(base() + '/privacy')))];
   // wallet
@@ -533,9 +601,15 @@ function settingsView() {
     ...sSec('Wallets on this device · ' + (vaultWallets.length ? (unlocked ? 'unlocked' : 'locked') : 'none'), ...(vaultWallets.length ? wl : [sRow('wallet', 'No wallet yet', 'No wallet is stored in this extension.')])),
     ...sSec('Add or restore', sLink('plus', vaultWallets.length ? 'Add a new wallet' : 'Create wallet', 'A new wallet with its own master key', () => createFlow(false)), sLink('key', 'Restore from master key', 'Type a master key you wrote down', () => createFlow(true)), sLink('file', 'Restore backup file', 'An encrypted backup from this extension or the website', fileFlow),
       vaultWallets.length ? sLink('download', 'Download encrypted backup', 'Opens only with your password', async () => { const blob = new Blob([await V.exportFile()], { type: 'application/json' }); const u = URL.createObjectURL(blob); const l = h('a', { href: u, download: `parano1d-world-extension-backup-${new Date().toISOString().slice(0, 10)}.json` }); document.body.append(l); l.click(); l.remove(); setTimeout(() => URL.revokeObjectURL(u), 1000); }) : null),
+    ...(vaultWallets.length ? sSec('Key passphrase',
+      sRow('key', 'Key passphrase', kpState.on ? 'On · asked at every unlock. A second seal on your keys (Argon2id, 64 MiB). Never stored; forget it and only your master key restores the wallet.' : 'Off. When on, your keys get a second seal and the key passphrase is typed at every unlock (about 3 seconds).',
+        h('span', { class: 'st-ctl' }, ...(kpState.on ? [h('button', { class: 'mini', disabled: !unlocked, onclick: () => kpSheet('change') }, 'Change'), h('button', { class: 'mini danger', disabled: !unlocked, onclick: () => kpSheet('off') }, 'Turn off'), h('button', { class: 'mini', onclick: () => kpSheet('forgot') }, 'Forgot it')]
+          : [h('button', { class: 'mini', disabled: !unlocked, onclick: () => kpSheet('on') }, unlocked ? 'Turn on' : 'Unlock first')])), { id: 'kp-row' }),
+      sSwitch('set-kp-every', 'shield', 'Ask before every approval', !kpState.on ? 'Off. Turn on the key passphrase first.' : kpState.every ? 'On: every approval needs the key passphrase as well as the PIN.' : 'Off: the PIN approves; the key passphrase is asked at unlock.', kpState.every, () => { if (kpState.on) kpSheet(kpState.every ? 'every-off' : 'every-on'); })) : []),
     ...sSec('Unlock', sRow('lock', 'Unlock with', 'With PIN, a locked wallet reopens with your PIN for up to 12 hours; after that, or 5 wrong PINs, the password is needed.', h('div', { class: 'seg st-seg', role: 'radiogroup', 'aria-label': 'Unlock with' }, [['password', 'Password'], ['pin', 'PIN']].map(([k, l]) => h('button', { type: 'button', role: 'radio', 'aria-checked': String(V.unlockMethod() === k), onclick: async () => { await V.setUnlockMethod(k); render(); } }, l)))),
+      sRow('lock', 'Auto-lock', 'Locks the wallet by itself after this long without activity.', h('div', { class: 'seg st-seg', role: 'radiogroup', 'aria-label': 'Auto-lock after' }, V.AUTO_LOCK_CHOICES.map(n => h('button', { type: 'button', role: 'radio', 'aria-checked': String(V.autoLockMinutes() === n), 'aria-label': n === 60 ? '1 hour' : n === 1 ? '1 minute' : n + ' minutes', onclick: () => { try { V.setAutoLock(n); } catch {} render(); } }, n === 60 ? '1h' : n + 'm')))),
       unlocked ? sLink('lock', 'Lock now', 'Keys are wiped from memory', () => { V.lock(); render(); }) : vaultWallets.length ? sLink('lock', 'Unlock', 'Open your wallet with your password or PIN', unlockSheet) : null),
-    h('p', { class: 'help' }, 'Encrypted with your device password (PBKDF2-SHA256, 600,000 rounds, AES-256-GCM). Keys are wiped from memory on lock, after 15 minutes idle and when the panel closes.')];
+    h('p', { class: 'help' }, 'Encrypted with your device password (Argon2id, AES-256-GCM). Keys are wiped from memory on lock, after the auto-lock time and when the panel closes.')];
 }
 
 /** Pick which wallet a connected site sees: names + first 6 / last 4, one tap, the site is notified. */

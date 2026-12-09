@@ -10,7 +10,7 @@ Your Parano1d World wallets in the toolbar.
 
 ## Security
 - Wallets created or restored **in the extension** are kept in the same encrypted vault as the website
-  (`lib/core/vault.js`, byte-identical and tested): PBKDF2 600,000 rounds + AES-GCM, unlocked in memory only. The
+  (`lib/core/vault.js`, byte-identical and tested): Argon2id (19 MiB, 2 passes) + AES-GCM; older PBKDF2 vaults upgrade on the next password unlock, unlocked in memory only. The
   password and PIN are never stored. Wallets **linked from the website** are kept as public addresses and nicknames only.
 - Linking happens on parano1dworld.com after unlock + PIN. The content script accepts the message only from the
   page itself (same window, same origin) and the service worker only from the allowed site.

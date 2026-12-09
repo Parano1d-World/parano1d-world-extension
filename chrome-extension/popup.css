@@ -341,3 +341,21 @@ button.nft,button.coll{border-radius:12px!important;min-height:0;box-shadow:none
 
 /* Official NOID coin icon (the iOS app's NOIDCoin artwork). */
 .noid-ico{display:inline-block;width:1.1em;height:1.1em;vertical-align:-.2em;margin-right:.3em;border-radius:50%}
+
+/* ---------- Terminal (iOS tokens, owner-approved 27 Nov 2026): the Dark structure with its own colours and type ---------- */
+[data-look=terminal]{--bg:#0c1311;--bg2:#0f1815;--card:#121c18;--card2:#15211c;--line:#26352e;--line2:#33473d;--text:#eef5f0;--muted:#8ea39a;--dim:#7d9389;--green:#72f0a8;--green2:#5fd894;--glow:rgba(114,240,168,.08);--ink:#0c1311;--chip:#173326}
+[data-look=terminal][data-paranoid=on]{--bg:#13100c;--bg2:#17130e;--card:#1d1712;--card2:#211a14;--line:#3d3024;--line2:#4d3c2b;--text:#fff3e6;--muted:#c2af9b;--dim:#a8957f;--green:#ff9b36;--green2:#e8851f;--glow:rgba(255,155,54,.08);--ink:#13100c;--chip:#33230f}
+[data-look=terminal] body{background:var(--bg)}
+[data-look=terminal] :is(h1,h2,h3,.brand b,.bal,.hero-link h2){font-family:-apple-system,BlinkMacSystemFont,'SF Pro Display','Segoe UI',Roboto,sans-serif!important;font-weight:800!important;letter-spacing:-.02em}
+[data-look=terminal] :is(.label,.sect,.help,.mono,.addr){font-family:ui-monospace,'SF Mono',Menlo,Consolas,monospace!important;letter-spacing:.1em}
+[data-look=terminal] .card{border-radius:20px;border:1px solid var(--line);background:var(--card)}
+[data-look=terminal] .actions button:first-child{background:var(--green);color:var(--ink);border-color:var(--green);font-weight:700}
+[data-look=terminal] .tabs button[aria-selected=true]{background:var(--chip);outline:1px solid var(--green);outline-offset:-1px}
+/* Unchecked sites (owner-approved concept, 6 Dec 2026): red warning with a typed site name, and a red band on every request. */
+.card.red{border:2px solid #ff4d4d;background:linear-gradient(180deg,rgba(255,77,77,.16),rgba(255,77,77,.05))}
+.red-ic{width:44px;height:44px;border-radius:50%;display:grid;place-items:center;background:#ff4d4d;color:#fff;font-size:22px;font-weight:800}
+.card.red h2{color:#ff6b6b;margin:8px 0 6px;font-size:18px}.card.red ul{margin:10px 0 0;padding-left:18px;font-size:13px;display:flex;flex-direction:column;gap:4px}
+.red-dom{margin:12px 0;padding:10px;border-radius:12px;background:rgba(0,0,0,.22);border:1px solid rgba(255,77,77,.5);overflow-wrap:anywhere}.red-dom small{font-size:14px;opacity:.75}.red-dom b{font-size:21px}
+.red-in{width:100%;box-sizing:border-box;font:600 16px ui-monospace,SFMono-Regular,Menlo,monospace;padding:11px;border-radius:12px;border:1px solid rgba(127,127,127,.35);background:transparent;color:inherit}
+.band-unchecked{background:#d93636;color:#fff;font-weight:800;font-size:12px;letter-spacing:.6px;text-align:center;padding:9px;border-radius:12px;margin-bottom:10px;overflow-wrap:anywhere}
+.txcheck{display:flex;gap:8px;align-items:baseline;padding:0 12px 8px 44px;flex-wrap:wrap}.txcheck .pos{color:var(--pos,#3ddc84)}

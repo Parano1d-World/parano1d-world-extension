@@ -6,6 +6,8 @@
 //    data or needs a signature. It never touches keys: the vault lives only in the extension's own pages.
 import { allowedSite, cleanAccounts, siteOrigin, cleanRpc, RPC_ERR, CHAIN_ID, ADDR } from './common.js';
 import { SITE_TRADES } from './config.js';
+import { siteStatus } from './lib/core/site-check.js';
+import { tradeBlockedHere, TRADE_OFF_TEXT } from './lib/core/regions.js';
 import { SITE } from './config.js';
 import { approvalOk, reviewDigest } from './lib/core/payment-approval.js';
 const DEV = (chrome.runtime.getManifest().host_permissions || []).some(h => h.startsWith('http://127.0.0.1'));
@@ -35,11 +37,13 @@ async function openPending(owner) {
 
 async function notify(origin, event, data) { for (const t of tabsOf.get(origin) || []) chrome.tabs.sendMessage(t, { type: 'p1w-event', event, data }).catch(() => {}); }
 
-async function approval(origin, method, params, tabId) {
+const uncheckedReq = new Set(); // origins whose current request came from a person-approved unchecked site
+async function approval(origin, method, params, tabId, extra = {}) {
+  if (!extra.unchecked && uncheckedReq.has(origin)) extra = { ...extra, unchecked: true };
   for (const p of pending.values()) if (p.origin === origin) return err('pending');
   const req = crypto.randomUUID();
   return new Promise(resolve => {
-    pending.set(req, { origin, method, params, tabId, resolve, windowId: null });
+    pending.set(req, { origin, method, params, tabId, resolve, windowId: null, ...extra });
     chrome.windows.create({ url: chrome.runtime.getURL(`approve.html?req=${req}`), type: 'popup', width: 400, height: 660, focused: true })
       .then(w => { const p = pending.get(req); if (p) p.windowId = w.id; })
       .catch(() => { pending.delete(req); resolve(err('rejected')); });
@@ -48,13 +52,47 @@ async function approval(origin, method, params, tabId) {
 chrome.windows.onRemoved.addListener(id => { for (const [req, p] of pending) if (p.windowId === id) { pending.delete(req); p.resolve(err('rejected')); } });
 
 async function api(path) {
-  const r = await fetch(SITE + path, { credentials: 'omit', cache: 'no-store', headers: { accept: 'application/json' } });
+  const r = await fetch(SITE + path, { redirect: 'error', credentials: 'omit', cache: 'no-store', headers: { accept: 'application/json' } });
   const j = await r.json().catch(() => null); if (!r.ok || !j?.ok) throw new Error('Wallet data unavailable'); return j;
 }
+
+// ---- Market order alerts (owner decision 1 Dec 2026): a badge with how many orders need you, and a notification for
+// new orders, replies, shipping and delivery. Read-only key from the market account page; checked every 5 minutes.
+const ALERTS = 'p1w-alerts';
+async function alertsBase() { const { site } = await chrome.storage.local.get('site'); return site && allowedSite(site, DEV ? ['dev'] : []) ? site : SITE; }
+export async function checkAlerts(fetchImpl = fetch) {
+  const { alerts } = await chrome.storage.local.get('alerts'); if (!alerts?.token) { chrome.action.setBadgeText({ text: '' }).catch(() => {}); return null; }
+  let r, j; try { r = await fetchImpl((await alertsBase()) + '/api/stores/alerts/feed?since=' + (alerts.since || 0), { credentials: 'omit', cache: 'no-store', headers: { accept: 'application/json', authorization: 'Bearer ' + alerts.token } }); j = await r.json().catch(() => null); } catch { return null; }
+  if (r.status === 401 || j?.revoked) { await chrome.storage.local.remove('alerts'); chrome.action.setBadgeText({ text: '' }).catch(() => {}); return null; }
+  if (!j?.ok) return null;
+  const n = (j.needs?.buyer || 0) + (j.needs?.seller || 0);
+  chrome.action.setBadgeBackgroundColor?.({ color: '#1f9d5c' }).catch?.(() => {}); chrome.action.setBadgeText({ text: n ? String(Math.min(n, 99)) : '' }).catch(() => {});
+  const seen = new Set(alerts.seen || []), fresh = (j.events || []).filter(e => !seen.has(String(e.id))).slice(0, 5);
+  if (alerts.since) for (const e of fresh) chrome.notifications?.create('p1wo:' + String(e.orderId).replace(/[^A-Za-z0-9]/g, '') + ':' + e.id, { type: 'basic', iconUrl: 'icons/icon128.png', title: String(e.label || 'Order update').slice(0, 60), message: String(e.title || '').slice(0, 120), priority: 1 });
+  await chrome.storage.local.set({ alerts: { ...alerts, since: j.at || Date.now(), needs: n, items: (j.items || []).slice(0, 10), seen: [...(j.events || []).map(e => String(e.id)), ...seen].slice(0, 200), checkedAt: Date.now() } });
+  return j;
+}
+chrome.alarms?.onAlarm.addListener(a => { if (a.name === ALERTS) checkAlerts(); });
+chrome.notifications?.onClicked.addListener(async id => { const m = /^p1wo:([A-Za-z0-9]{6,24}):/.exec(id); if (!m) return; chrome.tabs.create({ url: (await alertsBase()) + '/#Stores/o/' + m[1] }); chrome.notifications.clear(id); });
+chrome.runtime.onStartup?.addListener(() => chrome.storage.local.get('alerts').then(({ alerts }) => { if (alerts?.token) chrome.alarms?.create(ALERTS, { periodInMinutes: 5 }); checkAlerts(); }));
 
 async function rpc(msg, sender) {
   const origin = siteOrigin(sender, DEV); if (!origin) return err('origin');
   const c = cleanRpc(msg); if (c.error) return err(c.error);
+  // Checked sites only (owner, 6 Dec 2026): parano1dworld.com and noidium.com; look-alikes, http and IP addresses
+  // never; other sites stay refused until the person turns them on through the red-warning flow.
+  if (c.method !== 'p1w_chainId') { const st = siteStatus(origin, { dev: DEV });
+    if (st.kind === 'never') return { error: { code: 4100, message: `This wallet never connects to ${st.host}: ${st.reason}.` } };
+    if (st.kind === 'unchecked') {
+      const { uncheckedOk = {} } = await chrome.storage.local.get('uncheckedOk'), e = uncheckedOk[origin], live = e && Date.now() - e.last <= 24 * 60 * 60e3;
+      if (c.method === 'p1w_disconnect' || (e && !live)) { delete uncheckedOk[origin]; await chrome.storage.local.set({ uncheckedOk }); }
+      if (live && c.method !== 'p1w_disconnect') { uncheckedOk[origin] = { ...e, last: Date.now() }; await chrome.storage.local.set({ uncheckedOk }); }
+      else if (c.method === 'p1w_requestAccounts') { const all = await sites(); if (all[origin]) { delete all[origin]; await chrome.storage.local.set({ sites: all }); } return approval(origin, c.method, c.params, sender.tab?.id, { unchecked: true, gate: { host: st.host, base: st.base } }); }
+      else if (c.method !== 'p1w_disconnect') return { error: { code: 4100, message: `${st.host} isn't on this wallet's checked list (Parano1d World and Noidium). Connect it first.` } };
+      uncheckedReq.add(origin);
+    } }
+  // Banned regions (this computer's region setting; never an IP lookup): no trade signing.
+  if (['p1w_nativeRequest', 'p1w_signTransaction', 'p1w_sendTransaction'].includes(c.method) && tradeBlockedHere()) return { error: { code: 4900, message: TRADE_OFF_TEXT } };
   if (sender.tab?.id !== undefined) { if (!tabsOf.has(origin)) tabsOf.set(origin, new Set()); tabsOf.get(origin).add(sender.tab.id); }
   const all = await sites(), site = all[origin], allowed = site?.accounts || [];
   switch (c.method) {
@@ -81,7 +119,8 @@ async function rpc(msg, sender) {
     case 'p1w_nativeRequest': { // a trade or NFT action from a connected site: prepared, decoded and signed only in the approval window
       if (!allowed.length) return err('unauthorized');
       const { siteSigning = {} } = await chrome.storage.local.get('siteSigning');
-      if (SITE_TRADES !== true || siteSigning[origin] !== true) return err('off');
+      // Checked sites (parano1dworld.com, noidium.com) may ask for trades without a separate switch; others need it.
+      if (SITE_TRADES !== true || (siteSigning[origin] !== true && siteStatus(origin, { dev: DEV }).kind !== 'checked')) return err('off');
       return approval(origin, c.method, [{ request: c.params[0].request, owner: allowed[0] }], sender.tab?.id);
     }
     default: // signing: only for a connected address, and always through the approval window
@@ -98,15 +137,23 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     if (!allowedSite(origin, DEV ? ['dev'] : [])) { reply({ ok: false, error: 'This site is not Parano1d World' }); return; }
     const accounts = cleanAccounts(msg.accounts);
     if (!accounts.length) { reply({ ok: false, error: 'No wallets received' }); return; }
-    const ap = msg.appearance && ['system', 'dark', 'light', 'cyber', 'world'].includes(msg.appearance.theme) ? { theme: msg.appearance.theme, paranoid: msg.appearance.paranoid === true } : null;
+    const ap = msg.appearance && ['system', 'dark', 'light', 'terminal', 'cyber', 'world'].includes(msg.appearance.theme) ? { theme: msg.appearance.theme, paranoid: msg.appearance.paranoid === true } : null;
     chrome.storage.local.set({ site: origin, accounts, active: accounts[0].address, linkedAt: Date.now(), ...(ap ? { appearance: ap } : {}) }).then(() => reply({ ok: true, count: accounts.length }));
     return true;
   }
+  // Market order alerts key from the market account page (read-only; the owner pressed the button there).
+  if (msg?.type === 'alerts-link' && sender.tab && sender.id === chrome.runtime.id) {
+    const origin = sender.origin || (sender.url ? new URL(sender.url).origin : '');
+    if (!allowedSite(origin, DEV ? ['dev'] : []) || typeof msg.token !== 'string' || !/^p1wa_[A-Za-z0-9_-]{40,64}$/.test(msg.token)) { reply({ ok: false }); return; }
+    chrome.storage.local.set({ alerts: { token: msg.token, since: 0, seen: [], linkedAt: Date.now() } }).then(() => { chrome.alarms?.create(ALERTS, { periodInMinutes: 5, delayInMinutes: 0.1 }); checkAlerts(); reply({ ok: true }); });
+    return true;
+  }
+  if (msg?.type === 'p1w-alerts-off' && sender.id === chrome.runtime.id && (sender.url || '').startsWith(chrome.runtime.getURL(''))) { chrome.storage.local.remove('alerts').then(() => { chrome.alarms?.clear(ALERTS); chrome.action.setBadgeText({ text: '' }).catch(() => {}); reply(true); }); return true; }
   // Connector requests from websites (via bridge.js).
   if (msg?.type === 'p1w-rpc' && sender.id === chrome.runtime.id && sender.tab) { rpc(msg, sender).then(reply, () => reply(err('rejected'))); return true; }
   // The approval window (an extension page) reads its request and sends the decision.
   const fromExt = sender.id === chrome.runtime.id && (sender.url || '').startsWith(chrome.runtime.getURL('')); // the extension's own pages only (the approval window is a tab)
-  if (msg?.type === 'p1w-approval-get' && fromExt) { const p = pending.get(msg.req); reply(p ? { origin: p.origin, method: p.method, params: p.params } : null); return; }
+  if (msg?.type === 'p1w-approval-get' && fromExt) { const p = pending.get(msg.req); reply(p ? { origin: p.origin, method: p.method, params: p.params, unchecked: p.unchecked === true, gate: p.gate || null } : null); return; }
   if (msg?.type === 'p1w-approval-decide' && fromExt) {
     const p = pending.get(msg.req); if (!p) { reply(false); return; }
     pending.delete(msg.req);
@@ -115,7 +162,8 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       else if (p.method === 'p1w_requestAccounts') {
         const accounts = (Array.isArray(msg.accounts) ? msg.accounts : []).filter(a => ADDR.test(a)).slice(0, 12);
         if (!accounts.length) p.resolve(err('rejected'));
-        else { const all = await sites(); all[p.origin] = { accounts, at: Date.now() }; await chrome.storage.local.set({ sites: all }); p.resolve({ result: accounts }); notify(p.origin, 'accountsChanged', accounts); }
+        else { if (p.gate) { if (msg.typed !== p.gate.base) { p.resolve(err('rejected')); return; } const { uncheckedOk = {} } = await chrome.storage.local.get('uncheckedOk'); uncheckedOk[p.origin] = { at: Date.now(), last: Date.now() }; await chrome.storage.local.set({ uncheckedOk }); }
+          const all = await sites(); all[p.origin] = { accounts, at: Date.now() }; await chrome.storage.local.set({ sites: all }); p.resolve({ result: accounts }); notify(p.origin, 'accountsChanged', accounts); }
       } else if (p.method === 'p1w_nativeRequest') {
         // The approval window prepared, decoded, PIN-authorized and submitted it; it reports only the transaction id.
         if (typeof msg.txid === 'string' && /^[0-9a-f]{64}$/.test(msg.txid)) {

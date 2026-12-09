@@ -1,7 +1,10 @@
 // Approval window for website requests (connect, sign). Shows the site's real address (from Chrome, not the
 // page), what it will be able to see, and asks you. Keys stay here: sites only ever get public addresses.
+import { startI18n } from './i18n.js';
+startI18n(); // Spanish / Chinese when the browser uses them (iOS 250 parity)
 import { shortAddr, originWarnings, formatMicro, cleanNativeRequest } from './common.js';
 import { SITE } from './config.js';
+import { checkTrade } from './lib/core/trade-check.js';
 import * as V from './lib/core/vault.js';
 const $ = id => document.getElementById(id);
 const h = (tag, props = {}, ...kids) => { const n = document.createElement(tag); for (const [k, v] of Object.entries(props)) { if (k === 'class') n.className = v; else if (k.startsWith('on')) n[k] = v; else if (v !== null && v !== undefined && v !== false) n.setAttribute(k, v === true ? '' : v); } for (const c of kids.flat(9)) if (c !== null && c !== undefined && c !== false) n.append(c); return n; };
@@ -13,11 +16,29 @@ const decide = d => chrome.runtime.sendMessage({ type: 'p1w-approval-decide', re
   r.dataset.theme = mode; if (mode === 'cyber' || mode === 'world') r.dataset.mono = ''; if (p) r.dataset.paranoid = 'on'; })();
 
 const TITLES = { p1w_requestAccounts: 'wants to connect to your wallet', p1w_signMessage: 'asks you to sign a message', p1w_signTransaction: 'asks you to sign a transaction', p1w_sendTransaction: 'asks you to sign and send a transaction', p1w_nativeRequest: 'asks you to approve a trade' };
+let UNCHECKED = false, TYPED = '';
 function siteCard(origin, method) {
   const host = new URL(origin).host, warns = originWarnings(origin);
-  return h('section', { class: 'card site' }, h('div', { class: 'site-ic', 'aria-hidden': 'true' }, host.replace(/^www\./, '').slice(0, 1).toUpperCase()),
+  const card = h('section', { class: 'card site' }, h('div', { class: 'site-ic', 'aria-hidden': 'true' }, host.replace(/^www\./, '').slice(0, 1).toUpperCase()),
     h('div', { class: 'site-who' }, h('b', { id: 'site-host' }, host), h('span', {}, TITLES[method] || 'sent a request')),
     warns.length ? h('div', { class: 'warn site-warn', role: 'alert' }, warns.map(w => h('p', {}, w))) : null);
+  return UNCHECKED ? h('div', {}, h('div', { class: 'band-unchecked', role: 'alert' }, 'UNCHECKED SITE · ' + host), card) : card;
+}
+// The red warning for a site that isn't on the checked list (owner-approved concept, 6 Dec 2026).
+function gateView(r) {
+  return new Promise(resolve => {
+    const go = h('button', { class: 'ghost', id: 'red-go', type: 'button', disabled: true, onclick: () => resolve(inp.value.trim().toLowerCase()) }, 'Continue');
+    const inp = h('input', { class: 'red-in', id: 'red-in', autocomplete: 'off', spellcheck: 'false', placeholder: r.gate.base, 'aria-label': 'Type the site name ' + r.gate.base });
+    inp.oninput = () => { go.disabled = inp.value.trim().toLowerCase() !== r.gate.base; };
+    const app = $('app'); app.replaceChildren(
+      h('section', { class: 'card red', role: 'alert' }, h('div', { class: 'red-ic', 'aria-hidden': 'true' }, '⚠'), h('h2', {}, "This site isn't on the checked list"),
+        h('p', {}, 'Scam sites copy real ones. Only continue if you got this address from someone you trust.'),
+        h('div', { class: 'red-dom' }, h('small', {}, 'https://' + r.gate.host.slice(0, r.gate.host.length - r.gate.base.length)), h('b', { id: 'red-base' }, r.gate.base)),
+        h('ul', {}, h('li', {}, 'Checked sites: parano1dworld.com and noidium.com'), h('li', {}, 'Every request from this site shows a red "Unchecked site" band'), h('li', {}, 'Forgotten after 24 hours without use')), h('p', {}, "Trading laws differ by state and country. You're responsible for whether trading is allowed where you are.")),
+      h('section', { class: 'card' }, h('label', { class: 'label', for: 'red-in' }, "Type the site's name to continue"), inp, h('p', { class: 'foot' }, "Tapping alone can't approve a site that isn't checked.")),
+      h('div', { class: 'row bar' }, h('button', { class: 'primary', id: 'red-no', type: 'button', onclick: () => resolve(null) }, 'Keep me safe · Cancel'), go));
+    inp.focus();
+  });
 }
 const GROUP = { main: 'Main', game: 'Gaming', mining: 'Mining', other: 'Other' };
 const isGameSite = origin => { try { return /^play\.parano1dworld\.com$/i.test(new URL(origin).host); } catch { return false; } };
@@ -31,7 +52,7 @@ async function connectView(r) {
   const boxes = list.map(a => h('label', { class: 'pick' }, h('input', { type: 'checkbox', value: a.address, checked: a === pref }), h('span', {}, h('b', {}, a.nickname + (a === pref ? ' · suggested' : '')), h('span', { class: 'mono' }, a.address.slice(0, 6) + '…' + a.address.slice(-4) + ' · ' + a.kind))));
   const sync = () => { go.disabled = !boxes.some(b => b.querySelector('input').checked); };
   boxes.forEach(b => b.querySelector('input').onchange = sync);
-  go.onclick = async () => { const chosen = boxes.map(b => b.querySelector('input')).filter(i => i.checked).map(i => i.value); try { const { lastUsed = {} } = await chrome.storage.local.get('lastUsed'); lastUsed[r.origin] = chosen; await chrome.storage.local.set({ lastUsed }); } catch {} decide({ approve: true, accounts: chosen }); };
+  go.onclick = async () => { const chosen = boxes.map(b => b.querySelector('input')).filter(i => i.checked).map(i => i.value); try { const { lastUsed = {} } = await chrome.storage.local.get('lastUsed'); lastUsed[r.origin] = chosen; await chrome.storage.local.set({ lastUsed }); } catch {} decide({ approve: true, accounts: chosen, ...(TYPED ? { typed: TYPED } : {}) }); };
   return [siteCard(r.origin, r.method),
     list.length ? h('section', { class: 'card' }, h('div', { class: 'label' }, 'Choose wallets to share'), ...boxes) : h('section', { class: 'card' }, h('p', { class: 'warn' }, 'There is no wallet in this extension yet. Open the extension to create or restore one, then try again.')),
     h('section', { class: 'card' }, h('div', { class: 'label' }, 'This site will be able to'), h('ul', { class: 'ticks' }, h('li', {}, 'See the public address of the wallets you choose'), h('li', {}, 'See their balances, tokens and NFTs'), h('li', {}, 'Ask you to approve transactions'))),
@@ -60,7 +81,7 @@ function describe(q) {
     case 'trade': return { title: q.buy ? 'Buy a token' : 'Sell a token', rows: q.buy
       ? [['You pay', units(q.gross_input) + ' NOID'], ['You receive at least', units(q.minimum_output) + ' of token ' + short(q.asset_id)]]
       : [['You pay', units(q.gross_input) + ' of token ' + short(q.asset_id)], ['You receive at least', units(q.minimum_output) + ' NOID']],
-      extra: [['Price protection', q.slippage_bps === undefined ? '—' : (q.slippage_bps / 100) + ' % slippage'], ['Valid until block', String(q.valid_until)]] };
+      extra: [['Price protection', (q.slippage_bps === undefined ? 1 : q.slippage_bps / 100) + '% · fills at or above the minimum, or not at all'], ['Expires', 'at block ' + Number(q.valid_until).toLocaleString('en-US') + ' (about 15 minutes)']] };
     case 'buy_nft': return { title: 'Buy an NFT', rows: [['NFT', short(q.collection_id) + ' #' + q.serial], ['You pay at most', units(q.maximum_ask_micronoid) + ' NOID']], extra: [] };
     case 'list_nft': return { title: 'List an NFT for sale', rows: [['NFT', short(q.collection_id) + ' #' + q.serial], ['Asking price', units(q.ask_micronoid) + ' NOID']], extra: [['Listing ends at block', q.expiry_height >= 2 ** 53 - 1 ? 'no end' : String(q.expiry_height)]] };
     case 'cancel_listing': return { title: 'Cancel an NFT listing', rows: [['NFT', short(q.collection_id) + ' #' + q.serial]], extra: [] };
@@ -74,8 +95,22 @@ async function post(path, body) {
   const r = await fetch(SITE + path, { method: 'POST', credentials: 'omit', cache: 'no-store', headers: { 'content-type': 'application/json', accept: 'application/json', 'x-p1w-client': 'parano1d-world-extension' }, body: JSON.stringify(body) });
   const j = await r.json().catch(() => null); if (!r.ok || !j?.ok) throw new Error((j && j.error) || 'The node could not prepare this.'); return j;
 }
+// This wallet's own quote for exactly the site's swap (token, side, amount), from its own node connection.
+async function ownQuote(q) {
+  const amt = (BigInt(q.gross_input) / 1000000n) + '.' + String(BigInt(q.gross_input) % 1000000n).padStart(6, '0');
+  const r = await fetch(SITE + `/api/explorer/quote?id=${q.asset_id}&side=${q.buy ? 'buy' : 'sell'}&amount=${amt}&mode=in&slippageBps=${q.slippage_bps ?? 100}`, { redirect: 'error', credentials: 'omit', cache: 'no-store', headers: { accept: 'application/json' } });
+  const j = await r.json().catch(() => null); const d = j?.data || j; if (!r.ok || !d?.quote) throw new Error((j && j.error) || 'This wallet could not price the swap.'); return d.quote;
+}
 async function nativeView(r) {
-  const p = r.params[0] || {}, q = cleanNativeRequest(p.request), owner = p.owner, d = q && describe(q);
+  const p = r.params[0] || {}, owner = p.owner; let q = cleanNativeRequest(p.request), priceNote = null;
+  // Swaps: checked against this wallet's own quote (plans/decision-dex-trade-check-1206.md). A moved price is
+  // updated, never refused; a minimum below the chosen protection is refused; what is signed is the checked request.
+  if (q && q.action === 'trade') {
+    let c; try { c = checkTrade(q, await ownQuote(q)); } catch (x) { c = { ok: false, error: x.message + ' Nothing was signed.' }; }
+    if (!c.ok) return [siteCard(r.origin, r.method), h('section', { class: 'card rv-bad' }, h('p', { class: 'warn', id: 'nv-refused' }, c.error)), h('div', { class: 'row bar' }, h('button', { class: 'primary', id: 'no', type: 'button', onclick: () => decide({ approve: false }) }, 'OK'))];
+    q = c.request; if (c.updated) priceNote = 'Price updated: the market moved since the site quoted. These are this wallet\'s numbers now.';
+  }
+  const d = q && describe(q);
   const status = h('p', { class: 'help', id: 'nv-status', role: 'status' }, 'Preparing and checking the exact terms…');
   const ok = h('button', { class: 'primary', id: 'ok', type: 'button', disabled: true }, 'Approve');
   const no = h('button', { class: 'ghost', id: 'no', type: 'button', onclick: () => decide({ approve: false }) }, 'Reject');
@@ -84,10 +119,11 @@ async function nativeView(r) {
   const pwd = h('input', { type: 'password', id: 'nv-pass', autocomplete: 'current-password', placeholder: 'Wallet password' });
   const pin = h('input', { type: 'password', id: 'nv-pin', inputmode: 'numeric', autocomplete: 'off', maxlength: '6', placeholder: 'PIN' });
   const unlocked = V.state().unlocked;
+  const kpk = await V.keyPassphrase().catch(() => ({ on: false, every: false })), kp = h('input', { type: 'password', id: 'nv-kp', autocomplete: 'off', placeholder: 'Key passphrase' }); kp.hidden = !(kpk.on && (kpk.every || !unlocked));
   const card = h('section', { class: 'card' }, h('div', { class: 'label' }, d.title), ...d.rows.map(kv), ...d.extra.map(kv), h('div', { class: 'kv' }, h('span', {}, 'From'), h('b', { class: 'mono' }, (w ? w.nickname + ' · ' : '') + shortAddr(owner))), h('div', { id: 'nv-fee' }), status);
-  const out = [siteCard(r.origin, r.method), card];
+  const out = [siteCard(r.origin, r.method), priceNote ? h('p', { class: 'warn', id: 'nv-updated', role: 'status' }, priceNote) : null, card].filter(Boolean);
   if (!w) { status.textContent = 'This wallet\'s key is not in this extension, so it cannot sign here.'; return [...out, h('div', { class: 'row bar' }, no)]; }
-  out.push(h('section', { class: 'card' }, h('div', { class: 'label' }, 'Confirm with'), unlocked ? null : pwd, pin), h('div', { class: 'row bar' }, no, ok),
+  out.push(h('section', { class: 'card' }, h('div', { class: 'label' }, 'Confirm with'), unlocked ? null : pwd, kp, pin), h('div', { class: 'row bar' }, no, ok),
     h('p', { class: 'foot center' }, 'Checked by this wallet, not by the site. Your key never leaves this device.'));
   let plan = null;
   (async () => {
@@ -109,13 +145,24 @@ async function nativeView(r) {
   ok.onclick = async () => {
     if (!plan) return; ok.disabled = true; no.disabled = true;
     try {
-      if (!V.state().unlocked) await V.unlock(pwd.value);
-      await V.confirmPin(pin.value);
+      const kv_ = kp.hidden ? null : kp.value; kp.value = '';
+      if (!V.state().unlocked) await V.unlock(pwd.value, kv_);
+      await V.confirmPin(pin.value, kv_);
+      const spent = BigInt(plan.operation.maximum_fee_micronoid || '0') + (q.action === 'trade' && q.buy ? BigInt(q.gross_input) : q.action === 'buy_nft' ? BigInt(q.maximum_ask_micronoid) : 0n);
+      // Large-payment pause (off by default; extension popup): at or above the chosen amount, wait 10 s with Cancel before signing.
+      const lp = (await chrome.storage.local.get('largePay')).largePay || {};
+      const limit = lp.on === true && /^\d{1,9}$/.test(String(lp.noid ?? '1000')) ? BigInt(String(lp.noid ?? '1000')) * 1_000_000n : 0n;
+      if (limit > 0n && spent >= limit) {
+        const go = await new Promise(res => { let left = 10; const cancel = h('button', { class: 'ghost', type: 'button', onclick: () => { clearInterval(t); res(false); } }, 'Cancel');
+          status.replaceChildren('Large payment: signing in ', h('b', {}, String(left)), ' s. Nothing is signed yet. ', cancel); status.className = '';
+          const t = setInterval(() => { left -= 1; if (left <= 0) { clearInterval(t); res(true); } else status.querySelector('b').textContent = String(left); }, 1000); });
+        if (!go) { status.textContent = 'Cancelled. Nothing was signed or sent.'; status.className = 'warn'; ok.disabled = false; no.disabled = false; return; }
+      }
       status.textContent = 'Signing on this device… this takes about 10–20 seconds.';
       const auth = await V.authorizeOperation(w.id, plan.operation, plan.txid);
       status.textContent = 'Sending…';
       await post('/api/wallet/submit', { intent_hex: auth.intent_hex, txid: auth.txid });
-      decide({ approve: true, txid: auth.txid, spentMicro: String(BigInt(plan.operation.maximum_fee_micronoid || '0') + (q.action === 'trade' && q.buy ? BigInt(q.gross_input) : q.action === 'buy_nft' ? BigInt(q.maximum_ask_micronoid) : 0n)) });
+      decide({ approve: true, txid: auth.txid, spentMicro: String(spent) });
     } catch (x) { status.textContent = x.message + ' Nothing was sent.'; status.className = 'warn'; ok.disabled = false; no.disabled = false; }
   };
   return out;
@@ -125,6 +172,8 @@ async function nativeView(r) {
   const app = $('app'); app.replaceChildren();
   if (!r) { app.append(h('section', { class: 'card' }, h('p', {}, 'This request has expired.'))); return; }
   document.title = 'Parano1d World · ' + new URL(r.origin).host;
+  UNCHECKED = r.unchecked === true;
+  if (r.gate) { const typed = await gateView(r); if (!typed) { decide({ approve: false }); return; } TYPED = typed; app.replaceChildren(); }
   app.append(...(r.method === 'p1w_requestAccounts' ? await connectView(r) : r.method === 'p1w_nativeRequest' ? await nativeView(r) : signView(r)));
   document.querySelector('#ok:not([disabled]),#no')?.focus();
 })();

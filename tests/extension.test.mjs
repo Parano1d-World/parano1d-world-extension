@@ -7,7 +7,7 @@ const src = f => fs.readFileSync(new URL('../chrome-extension/' + f, import.meta
 test('manifest: MV3, minimal permissions, production hosts only, strict CSP', () => {
   assert.equal(man.manifest_version, 3);
   assert.ok(man.description.length <= 132 && man.name.length <= 75, 'Chrome Web Store limits: description 132, name 75');
-  assert.deepEqual(man.permissions, ['storage', 'sidePanel']); // sidePanel: the wallet opens in Chrome's side panel
+  assert.deepEqual(man.permissions, ['storage', 'sidePanel', 'alarms', 'notifications']); // sidePanel: the wallet opens in Chrome's side panel; alarms + notifications: market order alerts (owner decision 1 Dec 2026), no install warning
   assert.deepEqual(man.host_permissions, ['https://parano1dworld.com/*', 'https://www.parano1dworld.com/*']);
   assert.deepEqual(man.content_scripts[0].matches, man.host_permissions);
   assert.match(man.content_security_policy.extension_pages, /^script-src 'self' 'wasm-unsafe-eval'; object-src 'none'/); // wasm: the wallet engine checks and signs trades on this device
