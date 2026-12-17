@@ -10,6 +10,7 @@ import { siteStatus } from './lib/core/site-check.js';
 import { tradeBlockedHere, TRADE_OFF_TEXT } from './lib/core/regions.js';
 import { SITE } from './config.js';
 import { approvalOk, reviewDigest } from './lib/core/payment-approval.js';
+import { getSealed, setSealed } from './lib/sealed-local.js';
 const DEV = (chrome.runtime.getManifest().host_permissions || []).some(h => h.startsWith('http://127.0.0.1'));
 
 chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }).catch(() => {});
@@ -21,6 +22,34 @@ const tabsOf = new Map(); // origin -> Set(tabId), for accountsChanged events
 const pending = new Map(); // req -> { origin, method, params, tabId, resolve, windowId }
 // Trades this extension sent and the chain hasn't confirmed yet: reported as "pending" in balanceState (what was paid
 // plus the fee), so a site never offers the same coins twice. Cleared once the node sees the transaction, or after 30 min.
+// What this wallet approved (14 Dec, compact history like iOS 99): swaps and stakes are shown by what was asked for,
+// next to our node's NOID amounts. Only the request's own fields are kept: never a key, PIN or anything signed.
+const J_MAX = 300, HEX64 = /^[0-9a-f]{64}$/, DIG20 = /^\d{1,20}$/;
+async function journalAdd(owner, txid, q, origin, prior = null) {
+  if (typeof owner !== 'string' || !HEX64.test(txid) || !q || typeof q !== 'object') return;
+  let e = null;
+  if (q.action === 'trade' && HEX64.test(q.asset_id || '') && DIG20.test(String(q.gross_input)) && DIG20.test(String(q.minimum_output)))
+    e = q.buy ? { kind: 'swap', paidAsset: null, paid: String(q.gross_input), gotAsset: q.asset_id, minimum: String(q.minimum_output),
+        ...(prior && DIG20.test(prior.units) && Number.isSafeInteger(prior.height) ? { priorUnits: prior.units, priorHeight: prior.height } : {}) }
+      : { kind: 'swap', paidAsset: q.asset_id, paid: String(q.gross_input), gotAsset: null, minimum: String(q.minimum_output) };
+  else if (q.action === 'lock_token' && HEX64.test(q.asset_id || '') && DIG20.test(String(q.units)) && Number.isSafeInteger(q.unlock_height))
+    e = { kind: 'stake', asset: q.asset_id, units: String(q.units), unlockHeight: q.unlock_height };
+  else if (typeof q.action === 'string' && /^[a-z_]{1,24}$/.test(q.action)) e = { kind: 'token', action: q.action };
+  if (!e) return;
+  let host = ''; try { host = new URL(origin).host; } catch {}
+  const { journal = [] } = await chrome.storage.local.get('journal');
+  journal.unshift({ ...e, txid, owner, at: Date.now(), by: host.slice(0, 80) });
+  await chrome.storage.local.set({ journal: journal.filter((x, i, a) => a.findIndex(y => y.txid === x.txid) === i).slice(0, J_MAX) });
+}
+// A buy keeps the token's total held right before signing (staked outputs included), so history can later show the
+// exact amount received from the verified balance (16 Dec, design notes). Only a complete read counts.
+async function priorHeld(owner, rq) {
+  if (!rq || rq.action !== 'trade' || !rq.buy || !HEX64.test(rq.asset_id || '')) return null;
+  try { const hd = await api('/api/explorer/holdings?id=' + owner);
+    if (!Array.isArray(hd.assets) || hd.more || hd.unreadable || !Number.isSafeInteger(hd.height)) return null;
+    const t = hd.assets.find(x => x?.assetId === rq.asset_id);
+    return (t ? DIG20.test(String(t.units)) : hd.assets.length < 40) ? { units: t ? String(t.units) : '0', height: hd.height } : null; } catch { return null; }
+}
 async function addPending(owner, txid, spent) {
   const { sitePending = [] } = await chrome.storage.local.get('sitePending');
   sitePending.push({ owner, txid, spent, at: Date.now() }); await chrome.storage.local.set({ sitePending: sitePending.slice(-40) });
@@ -61,7 +90,7 @@ async function api(path) {
 const ALERTS = 'p1w-alerts';
 async function alertsBase() { const { site } = await chrome.storage.local.get('site'); return site && allowedSite(site, DEV ? ['dev'] : []) ? site : SITE; }
 export async function checkAlerts(fetchImpl = fetch) {
-  const { alerts } = await chrome.storage.local.get('alerts'); if (!alerts?.token) { chrome.action.setBadgeText({ text: '' }).catch(() => {}); return null; }
+  const alerts = await getSealed('alerts'); if (!alerts?.token) { chrome.action.setBadgeText({ text: '' }).catch(() => {}); return null; }
   let r, j; try { r = await fetchImpl((await alertsBase()) + '/api/stores/alerts/feed?since=' + (alerts.since || 0), { credentials: 'omit', cache: 'no-store', headers: { accept: 'application/json', authorization: 'Bearer ' + alerts.token } }); j = await r.json().catch(() => null); } catch { return null; }
   if (r.status === 401 || j?.revoked) { await chrome.storage.local.remove('alerts'); chrome.action.setBadgeText({ text: '' }).catch(() => {}); return null; }
   if (!j?.ok) return null;
@@ -69,17 +98,17 @@ export async function checkAlerts(fetchImpl = fetch) {
   chrome.action.setBadgeBackgroundColor?.({ color: '#1f9d5c' }).catch?.(() => {}); chrome.action.setBadgeText({ text: n ? String(Math.min(n, 99)) : '' }).catch(() => {});
   const seen = new Set(alerts.seen || []), fresh = (j.events || []).filter(e => !seen.has(String(e.id))).slice(0, 5);
   if (alerts.since) for (const e of fresh) chrome.notifications?.create('p1wo:' + String(e.orderId).replace(/[^A-Za-z0-9]/g, '') + ':' + e.id, { type: 'basic', iconUrl: 'icons/icon128.png', title: String(e.label || 'Order update').slice(0, 60), message: String(e.title || '').slice(0, 120), priority: 1 });
-  await chrome.storage.local.set({ alerts: { ...alerts, since: j.at || Date.now(), needs: n, items: (j.items || []).slice(0, 10), seen: [...(j.events || []).map(e => String(e.id)), ...seen].slice(0, 200), checkedAt: Date.now() } });
+  await setSealed('alerts', { ...alerts, since: j.at || Date.now(), needs: n, items: (j.items || []).slice(0, 10), seen: [...(j.events || []).map(e => String(e.id)), ...seen].slice(0, 200), checkedAt: Date.now() });
   return j;
 }
 chrome.alarms?.onAlarm.addListener(a => { if (a.name === ALERTS) checkAlerts(); });
 chrome.notifications?.onClicked.addListener(async id => { const m = /^p1wo:([A-Za-z0-9]{6,24}):/.exec(id); if (!m) return; chrome.tabs.create({ url: (await alertsBase()) + '/#Stores/o/' + m[1] }); chrome.notifications.clear(id); });
-chrome.runtime.onStartup?.addListener(() => chrome.storage.local.get('alerts').then(({ alerts }) => { if (alerts?.token) chrome.alarms?.create(ALERTS, { periodInMinutes: 5 }); checkAlerts(); }));
+chrome.runtime.onStartup?.addListener(() => getSealed('alerts').then(alerts => { if (alerts?.token) chrome.alarms?.create(ALERTS, { periodInMinutes: 5 }); checkAlerts(); }));
 
 async function rpc(msg, sender) {
   const origin = siteOrigin(sender, DEV); if (!origin) return err('origin');
   const c = cleanRpc(msg); if (c.error) return err(c.error);
-  // Checked sites only (owner, 6 Dec 2026): parano1dworld.com and noidium.com; look-alikes, http and IP addresses
+  // Checked sites only (6 Dec 2026): parano1dworld.com and noidium.com; look-alikes, http and IP addresses
   // never; other sites stay refused until the person turns them on through the red-warning flow.
   if (c.method !== 'p1w_chainId') { const st = siteStatus(origin, { dev: DEV });
     if (st.kind === 'never') return { error: { code: 4100, message: `This wallet never connects to ${st.host}: ${st.reason}.` } };
@@ -121,7 +150,8 @@ async function rpc(msg, sender) {
       const { siteSigning = {} } = await chrome.storage.local.get('siteSigning');
       // Checked sites (parano1dworld.com, noidium.com) may ask for trades without a separate switch; others need it.
       if (SITE_TRADES !== true || (siteSigning[origin] !== true && siteStatus(origin, { dev: DEV }).kind !== 'checked')) return err('off');
-      return approval(origin, c.method, [{ request: c.params[0].request, owner: allowed[0] }], sender.tab?.id);
+      const prior = await priorHeld(allowed[0], c.params[0].request);
+      return approval(origin, c.method, [{ request: c.params[0].request, owner: allowed[0] }], sender.tab?.id, prior ? { prior } : {});
     }
     default: // signing: only for a connected address, and always through the approval window
       if (!allowed.length) return err('unauthorized');
@@ -145,7 +175,7 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   if (msg?.type === 'alerts-link' && sender.tab && sender.id === chrome.runtime.id) {
     const origin = sender.origin || (sender.url ? new URL(sender.url).origin : '');
     if (!allowedSite(origin, DEV ? ['dev'] : []) || typeof msg.token !== 'string' || !/^p1wa_[A-Za-z0-9_-]{40,64}$/.test(msg.token)) { reply({ ok: false }); return; }
-    chrome.storage.local.set({ alerts: { token: msg.token, since: 0, seen: [], linkedAt: Date.now() } }).then(() => { chrome.alarms?.create(ALERTS, { periodInMinutes: 5, delayInMinutes: 0.1 }); checkAlerts(); reply({ ok: true }); });
+    setSealed('alerts', { token: msg.token, since: 0, seen: [], linkedAt: Date.now() }).then(() => { chrome.alarms?.create(ALERTS, { periodInMinutes: 5, delayInMinutes: 0.1 }); checkAlerts(); reply({ ok: true }); });
     return true;
   }
   if (msg?.type === 'p1w-alerts-off' && sender.id === chrome.runtime.id && (sender.url || '').startsWith(chrome.runtime.getURL(''))) { chrome.storage.local.remove('alerts').then(() => { chrome.alarms?.clear(ALERTS); chrome.action.setBadgeText({ text: '' }).catch(() => {}); reply(true); }); return true; }
@@ -153,6 +183,16 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   if (msg?.type === 'p1w-rpc' && sender.id === chrome.runtime.id && sender.tab) { rpc(msg, sender).then(reply, () => reply(err('rejected'))); return true; }
   // The approval window (an extension page) reads its request and sends the decision.
   const fromExt = sender.id === chrome.runtime.id && (sender.url || '').startsWith(chrome.runtime.getURL('')); // the extension's own pages only (the approval window is a tab)
+  // A NOID payment started in this wallet's own popup (owner, 14 Dec): it opens the same approval window as site
+  // requests. The window plans it with our node's data, checks it with the engine and signs only after the PIN.
+  if (msg?.type === 'p1w-own-pay' && fromExt) {
+    const amt = String(msg.amount || ''), ok = ADDR.test(String(msg.owner || '')) && ADDR.test(String(msg.to || '')) && msg.to !== msg.owner && /^\d{1,12}(\.\d{1,6})?$/.test(amt) && /[1-9]/.test(amt);
+    if (!ok) { reply({ ok: false, error: 'This payment is not complete.' }); return; }
+    const own = chrome.runtime.getURL('').replace(/\/$/, '');
+    if ([...pending.values()].some(p => p.origin === own)) { reply({ ok: false, error: 'A payment is already waiting in the signing window.' }); return; }
+    approval(own, 'p1w_ownPayment', [{ owner: msg.owner, to: msg.to, amount: amt }], null);
+    reply({ ok: true }); return;
+  }
   if (msg?.type === 'p1w-approval-get' && fromExt) { const p = pending.get(msg.req); reply(p ? { origin: p.origin, method: p.method, params: p.params, unchecked: p.unchecked === true, gate: p.gate || null } : null); return; }
   if (msg?.type === 'p1w-approval-decide' && fromExt) {
     const p = pending.get(msg.req); if (!p) { reply(false); return; }
@@ -164,11 +204,17 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
         if (!accounts.length) p.resolve(err('rejected'));
         else { if (p.gate) { if (msg.typed !== p.gate.base) { p.resolve(err('rejected')); return; } const { uncheckedOk = {} } = await chrome.storage.local.get('uncheckedOk'); uncheckedOk[p.origin] = { at: Date.now(), last: Date.now() }; await chrome.storage.local.set({ uncheckedOk }); }
           const all = await sites(); all[p.origin] = { accounts, at: Date.now() }; await chrome.storage.local.set({ sites: all }); p.resolve({ result: accounts }); notify(p.origin, 'accountsChanged', accounts); }
+      } else if (p.method === 'p1w_ownPayment') {
+        // Signed and submitted in the window; it reports the transaction id and what left the wallet (amount + fee).
+        if (typeof msg.txid === 'string' && /^[0-9a-f]{64}$/.test(msg.txid)) { const spent = /^\d{1,20}$/.test(String(msg.spentMicro || '')) ? String(msg.spentMicro) : '0';
+          await addPending(p.params[0].owner, msg.txid, spent); p.resolve({ result: { txid: msg.txid } }); }
+        else p.resolve(err('rejected'));
       } else if (p.method === 'p1w_nativeRequest') {
         // The approval window prepared, decoded, PIN-authorized and submitted it; it reports only the transaction id.
         if (typeof msg.txid === 'string' && /^[0-9a-f]{64}$/.test(msg.txid)) {
           const owner = p.params?.[0]?.owner, spent = /^\d{1,20}$/.test(String(msg.spentMicro || '')) ? String(msg.spentMicro) : '0';
           if (typeof owner === 'string') await addPending(owner, msg.txid, spent);
+          await journalAdd(owner, msg.txid, p.params?.[0]?.request, p.origin, p.prior || null);
           p.resolve({ result: { txid: msg.txid } }); notify(p.origin, 'balanceChanged', null); }
         else p.resolve(err('rejected'));
       } else {

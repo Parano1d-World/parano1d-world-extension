@@ -12,12 +12,14 @@ export const RPC_METHODS = Object.freeze({
  *  Each field is checked exactly; unknown fields are refused. Creating tokens or collections and minting are not offered. */
 const H64 = /^[0-9a-f]{64}$/, UINT = /^[1-9]\d{0,19}$/, SERIAL = /^\d{1,12}$/, HEIGHT = v => Number.isSafeInteger(v) && v > 0;
 export const NATIVE_ACTIONS = Object.freeze({
-  trade: { asset_id: v => H64.test(v), buy: v => typeof v === 'boolean', gross_input: v => UINT.test(v), minimum_output: v => UINT.test(v), slippage_bps: v => Number.isInteger(v) && v >= 0 && v <= 5000, valid_until: HEIGHT },
+  trade: { asset_id: v => H64.test(v), buy: v => typeof v === 'boolean', gross_input: v => UINT.test(v), minimum_output: v => UINT.test(v), slippage_bps: v => Number.isInteger(v) && v >= 10 && v <= 1500, valid_until: HEIGHT },
   buy_nft: { collection_id: v => H64.test(v), serial: v => SERIAL.test(v), maximum_ask_micronoid: v => UINT.test(v) },
   list_nft: { collection_id: v => H64.test(v), serial: v => SERIAL.test(v), ask_micronoid: v => UINT.test(v), expiry_height: HEIGHT },
   cancel_listing: { collection_id: v => H64.test(v), serial: v => SERIAL.test(v) },
   transfer_token: { asset_id: v => H64.test(v), units: v => UINT.test(String(v)), recipient: v => ADDR.test(v) },
   transfer_nft: { collection_id: v => H64.test(v), serial: v => SERIAL.test(String(v)), recipient: v => ADDR.test(v) },
+  // Stake ONE (13 Dec): lock tokens at the owner's own address until a block. The wallet shows and checks it before signing.
+  lock_token: { asset_id: v => H64.test(v), units: v => UINT.test(String(v)), unlock_height: HEIGHT },
 });
 const OPTIONAL = { trade: ['slippage_bps'] };
 /** A clean copy of a site's native request, or null. */

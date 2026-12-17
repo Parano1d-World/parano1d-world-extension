@@ -1,5 +1,5 @@
-// Which websites may use a wallet's connect / approve requests (owner, 6 Dec 2026, 19:09;
-// plans/decision-dex-only-our-site-1206.md). Built into each release, never downloaded.
+// Which websites may use a wallet's connect / approve requests (6 Dec 2026, 19:09;
+// design notes). Built into each release, never downloaded.
 //  - checked: https://parano1dworld.com, https://noidium.com and their subdomains, matched exactly;
 //  - never: http, bare IP addresses, look-alikes of the two checked sites;
 //  - any other https site: refused by default ("unchecked"); a person may turn one on only through the red-warning

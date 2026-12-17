@@ -46,7 +46,9 @@ const emit = () => listeners.forEach(f => { try { f(state()); } catch {} });
 // ---------- storage (localStorage + IndexedDB mirror) ----------
 let mem = null; // tests / storage-less browsers
 export function setStorageForTests(s) { mem = s; }
-function idb(mode, fn) {
+async function idb(mode, fn) {
+  // A read never creates the database: after Delete data it stays gone until a wallet is saved again.
+  if (mode === 'readonly') try { if (indexedDB.databases && !(await indexedDB.databases()).some(d => d.name === IDB)) return null; } catch {}
   return new Promise(resolve => {
     try { const r = indexedDB.open(IDB, 1); r.onupgradeneeded = () => r.result.createObjectStore('v'); r.onerror = () => resolve(null);
       r.onsuccess = () => { const db = r.result; db.onversionchange = () => db.close(); try { const tx = db.transaction('v', mode); const q = fn(tx.objectStore('v')); tx.oncomplete = () => { db.close(); resolve(q?.result ?? null); }; tx.onerror = () => { db.close(); resolve(null); }; } catch { db.close(); resolve(null); } };
@@ -391,11 +393,11 @@ export async function addWallet({ pin, nickname, role = 'game', importHex = null
 }
 /** Authorize a reviewed payment or native operation with one wallet's key, in the wallet engine (WebAssembly).
  *  The PIN must have been confirmed for exactly this operation by the caller (confirmWithPin). */
-export async function authorizeOperation(id, operation, expectedTxid) {
+export async function authorizeOperation(id, operation, expectedTxid, expectedLock = null) {
   if (!session) throw new Error('Unlock your wallet first.');
   const m = session.masters.get(id); if (!m) throw new Error('Wallet not found.');
   touch(); const { engine } = await import('../engine/engine.js');
-  const r = await engine({ op: 'authorize', master_hex: Array.from(m, b => b.toString(16).padStart(2, '0')).join(''), operation, expected_txid: expectedTxid });
+  const r = await engine({ op: 'authorize', master_hex: Array.from(m, b => b.toString(16).padStart(2, '0')).join(''), operation, expected_txid: expectedTxid, ...(expectedLock ? { expected_lock: expectedLock } : {}) }); // a stake: the engine re-checks the lock before signing
   if (!r.ok) throw new Error(r.error || 'Authorization failed. Nothing was sent.');
   return r;
 }
@@ -436,6 +438,13 @@ export async function setWalletCategory(id, category) {
   if (c && !nickOk(c)) throw new Error('Category: 1–24 letters, numbers, spaces, . _ \' -');
   const v = await load(); const w = v?.wallets.find(x => x.id === id); if (!w) throw new Error('Wallet not found.');
   if (c) w.category = c; else delete w.category; v.updated = Date.now(); await write(v); emit();
+}
+/** Put the wallets in this order (ids, from drag and drop). Unknown ids are ignored; any left out keep their place at the end. */
+export async function reorderWallets(ids) {
+  const v = await load(); if (!v) return; const byId = new Map(v.wallets.map(w => [w.id, w])), out = [];
+  for (const id of Array.isArray(ids) ? ids : []) { const w = byId.get(id); if (w) { out.push(w); byId.delete(id); } }
+  const next = [...out, ...byId.values()]; if (next.every((w, i) => w === v.wallets[i])) return;
+  v.wallets = next; v.updated = Date.now(); await write(v); emit();
 }
 /** Move a wallet up (-1) or down (+1) in the list. */
 export async function moveWallet(id, dir) {

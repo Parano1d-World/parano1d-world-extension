@@ -15,7 +15,7 @@ const decide = d => chrome.runtime.sendMessage({ type: 'p1w-approval-decide', re
   const mode = (c === 'cyber' || c === 'world') ? c : (c === 'dark' || (c === 'system' && !matchMedia('(prefers-color-scheme: light)').matches)) ? 'dark' : 'light';
   r.dataset.theme = mode; if (mode === 'cyber' || mode === 'world') r.dataset.mono = ''; if (p) r.dataset.paranoid = 'on'; })();
 
-const TITLES = { p1w_requestAccounts: 'wants to connect to your wallet', p1w_signMessage: 'asks you to sign a message', p1w_signTransaction: 'asks you to sign a transaction', p1w_sendTransaction: 'asks you to sign and send a transaction', p1w_nativeRequest: 'asks you to approve a trade' };
+const TITLES = { p1w_requestAccounts: 'wants to connect to your wallet', p1w_signMessage: 'asks you to sign a message', p1w_signTransaction: 'asks you to sign a transaction', p1w_sendTransaction: 'asks you to sign and send a transaction', p1w_nativeRequest: 'asks you to approve a trade' , stake: 'asks you to stake tokens'};
 let UNCHECKED = false, TYPED = '';
 function siteCard(origin, method) {
   const host = new URL(origin).host, warns = originWarnings(origin);
@@ -86,6 +86,7 @@ function describe(q) {
     case 'list_nft': return { title: 'List an NFT for sale', rows: [['NFT', short(q.collection_id) + ' #' + q.serial], ['Asking price', units(q.ask_micronoid) + ' NOID']], extra: [['Listing ends at block', q.expiry_height >= 2 ** 53 - 1 ? 'no end' : String(q.expiry_height)]] };
     case 'cancel_listing': return { title: 'Cancel an NFT listing', rows: [['NFT', short(q.collection_id) + ' #' + q.serial]], extra: [] };
     case 'transfer_token': return { title: 'Send tokens', rows: [['Amount', units(q.units) + ' of token ' + short(q.asset_id)], ['To', shortAddr(q.recipient)]], extra: [] };
+    case 'lock_token': return { title: 'Stake ONE (lock tokens)', rows: [['Lock', units(q.units) + ' of token ' + short(q.asset_id)], ['Unlocks at block', Number(q.unlock_height).toLocaleString('en-US')]], extra: [['Stays at', 'your own address'], ['Early unlock', 'not possible']] };
     case 'transfer_nft': return { title: 'Send an NFT', rows: [['NFT', short(q.collection_id) + ' #' + q.serial], ['To', shortAddr(q.recipient)]], extra: [] };
   }
   return null;
@@ -103,12 +104,13 @@ async function ownQuote(q) {
 }
 async function nativeView(r) {
   const p = r.params[0] || {}, owner = p.owner; let q = cleanNativeRequest(p.request), priceNote = null;
-  // Swaps: checked against this wallet's own quote (plans/decision-dex-trade-check-1206.md). A moved price is
+  // Swaps: checked against this wallet's own quote. A moved price is
   // updated, never refused; a minimum below the chosen protection is refused; what is signed is the checked request.
   if (q && q.action === 'trade') {
     let c; try { c = checkTrade(q, await ownQuote(q)); } catch (x) { c = { ok: false, error: x.message + ' Nothing was signed.' }; }
     if (!c.ok) return [siteCard(r.origin, r.method), h('section', { class: 'card rv-bad' }, h('p', { class: 'warn', id: 'nv-refused' }, c.error)), h('div', { class: 'row bar' }, h('button', { class: 'primary', id: 'no', type: 'button', onclick: () => decide({ approve: false }) }, 'OK'))];
     q = c.request; if (c.updated) priceNote = 'Price updated: the market moved since the site quoted. These are this wallet\'s numbers now.';
+    if (c.warn) priceNote = (priceNote ? priceNote + ' ' : '') + c.warn;
   }
   const d = q && describe(q);
   const status = h('p', { class: 'help', id: 'nv-status', role: 'status' }, 'Preparing and checking the exact terms…');
@@ -121,29 +123,39 @@ async function nativeView(r) {
   const unlocked = V.state().unlocked;
   const kpk = await V.keyPassphrase().catch(() => ({ on: false, every: false })), kp = h('input', { type: 'password', id: 'nv-kp', autocomplete: 'off', placeholder: 'Key passphrase' }); kp.hidden = !(kpk.on && (kpk.every || !unlocked));
   const card = h('section', { class: 'card' }, h('div', { class: 'label' }, d.title), ...d.rows.map(kv), ...d.extra.map(kv), h('div', { class: 'kv' }, h('span', {}, 'From'), h('b', { class: 'mono' }, (w ? w.nickname + ' · ' : '') + shortAddr(owner))), h('div', { id: 'nv-fee' }), status);
-  const out = [siteCard(r.origin, r.method), priceNote ? h('p', { class: 'warn', id: 'nv-updated', role: 'status' }, priceNote) : null, card].filter(Boolean);
+  const out = [siteCard(r.origin, q.action === 'lock_token' ? 'stake' : r.method), priceNote ? h('p', { class: 'warn', id: 'nv-updated', role: 'status' }, priceNote) : null, card].filter(Boolean);
   if (!w) { status.textContent = 'This wallet\'s key is not in this extension, so it cannot sign here.'; return [...out, h('div', { class: 'row bar' }, no)]; }
+  // A stake needs a tick first: the tokens can't move until the unlock block (same step as the phones).
+  const ackBox = q.action === 'lock_token' ? h('input', { type: 'checkbox', id: 'nv-ack' }) : null;
+  if (ackBox) out.push(h('section', { class: 'card' }, h('label', { class: 'pick', for: 'nv-ack' }, ackBox, h('span', {}, "I understand these tokens can't be sent or traded until block " + Number(q.unlock_height).toLocaleString('en-US') + '.'))));
+  const ready = () => { ok.disabled = !plan || (ackBox && !ackBox.checked); };
+  if (ackBox) ackBox.onchange = ready;
   out.push(h('section', { class: 'card' }, h('div', { class: 'label' }, 'Confirm with'), unlocked ? null : pwd, kp, pin), h('div', { class: 'row bar' }, no, ok),
     h('p', { class: 'foot center' }, 'Checked by this wallet, not by the site. Your key never leaves this device.'));
   let plan = null;
   (async () => {
     try {
-      const prep = await post('/api/wallet/native', { owner, request: q });
+      // A stake (lock_token) is planned as the exact transfer to this same wallet, then locked by the engine (plan_lock).
+      const isLock = q.action === 'lock_token', ask = isLock ? { action: 'transfer_token', asset_id: q.asset_id, units: String(q.units), recipient: owner } : q;
+      const prep = await post('/api/wallet/native', { owner, request: ask });
       const pl = prep.plan, review = pl?.review || {};
       if (!pl || pl.owner !== owner) throw new Error('The prepared transaction is for another wallet.');
       const fee = BigInt(review.fee_micronoid || '0'); if (fee > 1_000_000n) throw new Error('The network fee is unusually high.');
-      const operation = { native_plan: pl, expected_request: q, expected_chain: pl.chain_id, expected_parent_hash: review.parent_hash, maximum_fee_micronoid: String(fee) };
+      let operation = { native_plan: pl, expected_request: ask, expected_chain: pl.chain_id, expected_parent_hash: review.parent_hash, maximum_fee_micronoid: String(fee) };
       const { engine } = await import('./lib/engine/engine.js');
-      const check = await engine({ op: 'review', operation });
+      let txid = review.txid, lock = null;
+      if (isLock) { const lk = await engine({ op: 'plan_lock', operation, asset_id: q.asset_id, units: String(q.units), unlock_height: Number(q.unlock_height) });
+        if (!lk.ok) throw new Error('This wallet could not prepare the lock' + (lk.error ? ' (' + lk.error + ').' : '.')); operation = lk.operation; txid = lk.review.txid; lock = lk.lock; }
+      const check = await engine({ op: 'review', operation, ...(lock ? { expected_lock: lock } : {}) });
       if (!check.ok) throw new Error('This wallet could not verify the prepared transaction' + (check.error ? ' (' + check.error + ').' : '.'));
-      plan = { operation, txid: review.txid };
+      plan = { operation, txid, lock };
       $('nv-fee').replaceChildren(kv(['Network fee', units(String(fee)) + ' NOID']));
       status.textContent = 'Checked: the prepared transaction does exactly what is shown above.' + (prep.backup ? ' (Prepared by the public Parano1d node while our node is offline.)' : '');
-      ok.disabled = false;
+      ready();
     } catch (x) { status.textContent = x.message + ' Nothing was signed.'; status.className = 'warn'; }
   })();
   ok.onclick = async () => {
-    if (!plan) return; ok.disabled = true; no.disabled = true;
+    if (!plan || (ackBox && !ackBox.checked)) return; ok.disabled = true; no.disabled = true;
     try {
       const kv_ = kp.hidden ? null : kp.value; kp.value = '';
       if (!V.state().unlocked) await V.unlock(pwd.value, kv_);
@@ -159,7 +171,7 @@ async function nativeView(r) {
         if (!go) { status.textContent = 'Cancelled. Nothing was signed or sent.'; status.className = 'warn'; ok.disabled = false; no.disabled = false; return; }
       }
       status.textContent = 'Signing on this device… this takes about 10–20 seconds.';
-      const auth = await V.authorizeOperation(w.id, plan.operation, plan.txid);
+      const auth = await V.authorizeOperation(w.id, plan.operation, plan.txid, plan.lock);
       status.textContent = 'Sending…';
       await post('/api/wallet/submit', { intent_hex: auth.intent_hex, txid: auth.txid });
       decide({ approve: true, txid: auth.txid, spentMicro: String(spent) });
@@ -167,13 +179,100 @@ async function nativeView(r) {
   };
   return out;
 }
+// ---- NOID payments started in this wallet's popup (owner, 14 Dec 2026) ----
+// Same steps as the website wallet and the phones: our node supplies this wallet's coins, empty slots, anchor and fee
+// table; the engine here builds the payment and checks recipient, amount and that change comes back; the PIN approves;
+// the key signs on this computer. Signed bytes are kept until the chain shows them, and coins they spend are not
+// planned twice. The node can make a payment fail, never change who is paid or how much.
+const OWN_KEEP_MS = 6 * 3600_000;
+const toMicro = a => { const [i, f = ''] = String(a).split('.'); return (BigInt(i) * 1_000_000n + BigInt(f.padEnd(6, '0'))).toString(); };
+async function ownJournal() {
+  const { ownPay = [] } = await chrome.storage.local.get('ownPay'), keep = [];
+  for (const x of ownPay) {
+    if (!x || !/^[0-9a-f]{64}$/.test(x.txid) || Date.now() - x.at > OWN_KEEP_MS) continue;
+    try { const r = await fetch(SITE + '/api/explorer/tx?id=' + x.txid, { credentials: 'omit', cache: 'no-store', headers: { accept: 'application/json' } }); const j = await r.json().catch(() => null), t = j?.data || j;
+      if (r.ok && Number.isSafeInteger(t?.height ?? t?.tx?.height)) continue; } catch {} // in a block: its coins are settled
+    keep.push(x);
+  }
+  await chrome.storage.local.set({ ownPay: keep }); return keep;
+}
+async function payView(r) {
+  const p = r.params[0] || {}, owner = p.owner, to = p.to, micro = toMicro(p.amount);
+  const status = h('p', { class: 'help', id: 'nv-status', role: 'status' }, 'Preparing and checking the exact payment…');
+  const ok = h('button', { class: 'primary', id: 'ok', type: 'button', disabled: true }, 'Approve & send');
+  const no = h('button', { class: 'ghost', id: 'no', type: 'button', onclick: () => decide({ approve: false }) }, 'Cancel');
+  const ws = await V.wallets().catch(() => []), w = ws.find(x => x.addresses?.[0]?.address === owner);
+  const fee = h('div', { id: 'nv-fee' }, kv(['Network fee', 'checking…'])), total = h('div', { id: 'nv-total' });
+  const card = h('section', { class: 'card' }, h('div', { class: 'label' }, 'Send NOID'),
+    h('div', { class: 'kv col' }, h('span', {}, 'To'), h('b', { class: 'mono', id: 'nv-to' }, to)), kv(['Amount', units(micro) + ' NOID']), fee, total,
+    h('div', { class: 'kv' }, h('span', {}, 'From'), h('b', { class: 'mono' }, (w ? w.nickname + ' · ' : '') + shortAddr(owner))), status);
+  const head = h('section', { class: 'card site' }, h('div', { class: 'site-ic', 'aria-hidden': 'true' }, 'P'), h('div', { class: 'site-who' }, h('b', { id: 'site-host' }, 'This wallet'), h('span', {}, 'payment you started in the extension')));
+  if (!w) { status.textContent = 'This wallet\'s key is not in this extension, so it cannot sign here.'; status.className = 'warn'; return [head, card, h('div', { class: 'row bar' }, no)]; }
+  const unlocked = V.state().unlocked;
+  const pwd = h('input', { type: 'password', id: 'nv-pass', autocomplete: 'current-password', placeholder: 'Wallet password' });
+  const pin = h('input', { type: 'password', id: 'nv-pin', inputmode: 'numeric', autocomplete: 'off', maxlength: '6', placeholder: 'PIN' });
+  const kpk = await V.keyPassphrase().catch(() => ({ on: false, every: false })), kp = h('input', { type: 'password', id: 'nv-kp', autocomplete: 'off', placeholder: 'Key passphrase' }); kp.hidden = !(kpk.on && (kpk.every || !unlocked));
+  const again = h('button', { class: 'ghost', id: 'nv-again', type: 'button', hidden: true }, 'Send again');
+  const out = [head, card, h('section', { class: 'card' }, h('div', { class: 'label' }, 'Confirm with'), unlocked ? null : pwd, kp, pin), h('div', { class: 'row bar' }, no, again, ok),
+    h('p', { class: 'foot center' }, 'Checked by this wallet. Your key never leaves this computer.')];
+  let plan = null, signed = null;
+  (async () => {
+    try {
+      const reserved = (await ownJournal()).filter(x => x.owner === owner).flatMap(x => [...(x.inputs || []), ...(x.outputs || [])]);
+      const ctx = await post('/api/wallet/context', { owner });
+      const { engine } = await import('./lib/engine/engine.js');
+      const pl = await engine({ op: 'plan_payment', owner, to, amount_micronoid: micro, anchor_hex: ctx.anchor_hex, slots: ctx.slots, empty: ctx.empty, fees: ctx.fees, reserved });
+      if (!pl.ok) { const m = /have (\d+), need (\d+)/.exec(pl.error || ''); throw new Error(m ? `Not enough NOID: the amount plus the network fee is ${units(m[2])} NOID, and this wallet can spend ${units(m[1])} NOID.` : (pl.error || 'This payment could not be prepared.')); }
+      const o = pl.review?.outputs || [];
+      if (!o.length || o[0].address !== to || o[0].amount_micronoid !== micro) throw new Error('The prepared payment differs from your request.');
+      if (o.slice(1).some(x => x.address !== owner)) throw new Error('Change would not return to this wallet.');
+      const f = BigInt(pl.fee_micronoid); if (f > 1_000_000n) throw new Error('The network fee is unusually high.');
+      const check = await engine({ op: 'review', operation: pl.operation });
+      if (!check.ok || check.review?.txid !== pl.review.txid) throw new Error('This wallet could not verify the prepared payment.');
+      plan = { operation: pl.operation, review: pl.review, fee: f, height: ctx.height };
+      fee.replaceChildren(kv(['Network fee', units(String(f)) + ' NOID'])); total.replaceChildren(kv(['Total', units(String(BigInt(micro) + f)) + ' NOID']));
+      status.textContent = 'Checked: this pays exactly the address and amount above, and any change comes back to this wallet.'; status.className = 'help';
+      ok.disabled = false;
+    } catch (x) { status.textContent = x.message + ' Nothing was signed.'; status.className = 'warn'; }
+  })();
+  const send = async () => {
+    status.textContent = 'Sending…'; status.className = 'help';
+    try { await post('/api/wallet/submit', { intent_hex: signed.intent_hex, txid: signed.txid }); decide({ approve: true, txid: signed.txid, spentMicro: String(BigInt(micro) + plan.fee) }); }
+    catch (x) { status.textContent = 'Signed and saved, but not sent yet: ' + x.message + ' Send again resends the same signed payment; it can never pay twice.'; status.className = 'warn'; again.hidden = false; again.disabled = false; no.disabled = false; no.textContent = 'Close'; }
+  };
+  again.onclick = () => { again.disabled = true; send(); };
+  ok.onclick = async () => {
+    if (!plan) return; ok.disabled = true; no.disabled = true;
+    try {
+      const kv_ = kp.hidden ? null : kp.value; kp.value = '';
+      if (!V.state().unlocked) await V.unlock(pwd.value, kv_);
+      await V.confirmPin(pin.value, kv_); pin.value = ''; pwd.value = '';
+      const spent = BigInt(micro) + plan.fee, lp = (await chrome.storage.local.get('largePay')).largePay || {};
+      const limit = lp.on === true && /^\d{1,9}$/.test(String(lp.noid ?? '1000')) ? BigInt(String(lp.noid ?? '1000')) * 1_000_000n : 0n;
+      if (limit > 0n && spent >= limit) {
+        const go = await new Promise(res => { let left = 10; const cancel = h('button', { class: 'ghost', type: 'button', onclick: () => { clearInterval(t); res(false); } }, 'Cancel');
+          status.replaceChildren('Large payment: signing in ', h('b', {}, String(left)), ' s. Nothing is signed yet. ', cancel); status.className = '';
+          const t = setInterval(() => { left -= 1; if (left <= 0) { clearInterval(t); res(true); } else status.querySelector('b').textContent = String(left); }, 1000); });
+        if (!go) { status.textContent = 'Cancelled. Nothing was signed or sent.'; status.className = 'warn'; ok.disabled = false; no.disabled = false; return; }
+      }
+      status.textContent = 'Signing on this computer… this takes about 10–20 seconds.'; status.className = 'help';
+      const auth = await V.authorizeOperation(w.id, plan.operation, plan.review.txid);
+      signed = { txid: auth.txid, intent_hex: auth.intent_hex };
+      const { ownPay = [] } = await chrome.storage.local.get('ownPay');
+      ownPay.push({ txid: auth.txid, owner, to, micro, at: Date.now(), intent_hex: auth.intent_hex, inputs: (plan.review.input_refs || []).map(i => i.slot_index), outputs: (plan.review.outputs || []).map(o => o.slot_index) });
+      await chrome.storage.local.set({ ownPay: ownPay.slice(-20) });
+      await send();
+    } catch (x) { status.textContent = x.message + ' Nothing was sent.'; status.className = 'warn'; ok.disabled = !!signed; no.disabled = false; }
+  };
+  return out;
+}
 (async () => {
   const r = await chrome.runtime.sendMessage({ type: 'p1w-approval-get', req });
   const app = $('app'); app.replaceChildren();
   if (!r) { app.append(h('section', { class: 'card' }, h('p', {}, 'This request has expired.'))); return; }
-  document.title = 'Parano1d World · ' + new URL(r.origin).host;
+  document.title = r.method === 'p1w_ownPayment' ? 'Parano1d World · Send NOID' : 'Parano1d World · ' + new URL(r.origin).host;
   UNCHECKED = r.unchecked === true;
   if (r.gate) { const typed = await gateView(r); if (!typed) { decide({ approve: false }); return; } TYPED = typed; app.replaceChildren(); }
-  app.append(...(r.method === 'p1w_requestAccounts' ? await connectView(r) : r.method === 'p1w_nativeRequest' ? await nativeView(r) : signView(r)));
+  app.append(...(r.method === 'p1w_requestAccounts' ? await connectView(r) : r.method === 'p1w_nativeRequest' ? await nativeView(r) : r.method === 'p1w_ownPayment' ? await payView(r) : signView(r)));
   document.querySelector('#ok:not([disabled]),#no')?.focus();
 })();

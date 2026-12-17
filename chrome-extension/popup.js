@@ -4,10 +4,13 @@
 // Balances, tokens, markets and the chain come from the Parano1d World node; the NOID price from its feed.
 // Builds all DOM with createElement/textContent — no HTML strings from data.
 import { safeLabel } from './lib/core/token-safety.js';
+import * as CH from './lib/core/compact-history.js';
+import { noidFromUsd, usdOfNoid } from './lib/core/usd-amount.js';
 import { startI18n } from './i18n.js';
 startI18n(); // Spanish / Chinese when the browser uses them (iOS 250 parity)
 import { shortAddr, formatMicro } from './common.js';
 import { SITE, SITE_TRADES } from './config.js';
+import { getSealed } from './lib/sealed-local.js';
 import * as V from './lib/core/vault.js';
 import { keyGrid, keyDisplay, pinEntry, pinChooser } from './lib/core/secret-entry.js';
 import { configurePrice, watchPrice, lastPrice, sourceLine } from './lib/core/price.js';
@@ -104,7 +107,7 @@ function accounts() {
   return out;
 }
 async function load() {
-  st = { site: null, accounts: [], active: null, ...(await chrome.storage.local.get(['site', 'accounts', 'active', 'alerts'])) };
+  st = { site: null, accounts: [], active: null, ...(await chrome.storage.local.get(['site', 'accounts', 'active'])) }; st.alerts = await getSealed('alerts').catch(() => null);
   try { vaultWallets = await V.wallets(); } catch { vaultWallets = []; }
   try { kpState = await V.keyPassphrase(); } catch { kpState = { on: false, every: false }; }
   await adoptSiteAppearance(); render();
@@ -118,6 +121,20 @@ function sheet(title, ...body) {
     h('section', { class: 'sheet card', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'sheet-title' },
       h('div', { class: 'sheet-head' }, h('h2', { id: 'sheet-title' }, title), h('button', { class: 'icon', type: 'button', 'aria-label': 'Close', onclick: closeSheet }, '✕')), ...body));
   document.body.append(s); s.querySelector('input,textarea,button.primary')?.focus(); return s;
+}
+// One-time privacy choice after the first wallet on this browser (owner decision 8 Dec 2026). Shown once: the mark is
+// written when it opens, so closing it never brings it back.
+async function askPrivacyOnce() {
+  if ((await chrome.storage.local.get('privacy_intro')).privacy_intro === 'done') return;
+  await chrome.storage.local.set({ privacy_intro: 'done' });
+  const pick = v => h('button', { class: 'pi-card pi-' + v, type: 'button', id: 'pi-' + v, onclick: async () => { await setPrivacyLevel(v); closeSheet(); render(); } },
+    h('span', { class: 'pi-head' }, h('span', { class: 'pi-icon' }, svgPath(v === 'private' ? 'M12 2.5l7.5 3v6c0 4.9-3.2 8.9-7.5 10.5C7.7 20.4 4.5 16.4 4.5 11.5v-6z' : 'M13.5 2.5L5 13.5h6l-1 8 8.5-11h-6z')),
+      h('span', { class: 'pi-name' }, h('b', {}, v === 'private' ? 'Private' : 'Fast'), h('small', {}, v === 'private' ? 'Most private' : 'Fastest')), v === 'private' ? h('span', { class: 'pi-badge' }, 'Recommended') : null),
+    h('ul', { class: 'pi-pros' }, ...(v === 'private' ? ['Our node sees an address only for its balance and payments', 'Token, NFT and picture lookups stay off', 'Live USD prices stay on (no address is sent)'] : ['Tokens, NFTs and pictures load instantly', 'Everything shown right away']).map(t => h('li', {}, t))),
+    h('span', { class: 'pi-con' }, v === 'private' ? 'Tokens and NFTs don\u2019t show until you switch to Fast.' : 'Our node sees your IP address and the addresses you look up.'),
+    h('span', { class: 'pi-go' }, v === 'private' ? 'Use Private →' : 'Use Fast →'));
+  sheet('How private should it be?', h('p', { class: 'muted pi-lede' }, 'Your wallet is ready. Pick how this browser gets your wallet data. Change it any time in Settings → Network.'),
+    h('div', { class: 'pi-cards' }, pick('private'), pick('fast')), h('p', { class: 'pi-foot' }, 'Either way your keys never leave this device. A VPN hides your IP address in both.'));
 }
 function closeSheet() { const s = $('sheet'); if (s) { s.remove(); lastFocus?.focus?.(); } }
 const field = (id, label, props = {}) => h('div', { class: 'field' }, h('label', { for: id }, label), props.rows ? h('textarea', { id, autocomplete: 'off', spellcheck: 'false', ...props }) : h('input', { id, autocomplete: 'off', spellcheck: 'false', ...props }));
@@ -162,7 +179,7 @@ function createFlow(restore = false, pre = null) {
         const r = await V.setup({ password: $('w-pw').value, pin, nickname, importHex });
         grid?.clear(); $('w-pw').value = $('w-pw2').value = ''; pin1.clear(); pin2.clear();
         await load(); await chrome.storage.local.set({ active: r.wallet.addresses[0].address });
-        restore || pre ? closeSheet() : showBackup(r.masterHex, r.wallet.nickname, r.wallet.keyId);
+        restore || pre ? (closeSheet(), askPrivacyOnce()) : showBackup(r.masterHex, r.wallet.nickname, r.wallet.keyId, true);
       }
     }); } },
     restore ? h('p', { class: 'muted' }, 'Restore the 64-character hexadecimal master key exported by the official Parano1d wallet.') : null,
@@ -187,8 +204,8 @@ function createFlow(restore = false, pre = null) {
   })();
 }
 /** Back up like the iPhone app: 16 numbered groups to write down, then enter all 16 again to verify. */
-function showBackup(hex, name, keyIdText = '') {
-  let k = hex; const finish = () => { k = ''; closeSheet(); };
+function showBackup(hex, name, keyIdText = '', first = false) {
+  let k = hex; const finish = () => { k = ''; closeSheet(); if (first) askPrivacyOnce(); };
   const writeDown = () => {
     const ok = h('input', { type: 'checkbox', id: 'bk-ok' }), next = h('button', { class: 'primary', disabled: true }, 'Next · verify backup');
     const box = h('div', { id: 'bk-key' }, keyDisplay(k));
@@ -269,7 +286,7 @@ function unlockSheet() {
 
 // ---- onboarding ----
 function onboarding() {
-  // The iPhone app's welcome (plans/wallet-onboarding-design-ios.md §1), sized for the side panel.
+  // The iPhone app's welcome, sized for the side panel.
   return h('section', { class: 'card onboard welcome' }, h('img', { class: 'wlogo', src: 'icons/world-logo.png', alt: 'Parano1d World', width: 140, height: 140 }),
     h('h2', { class: 'whead' }, 'Your world.', h('br'), 'Your wallet.'),
     h('p', { class: 'muted' }, 'Create your Parano1d wallet or bring back an existing one. Your master key stays on this device.'),
@@ -309,6 +326,10 @@ function hero(a) {
 // collection's NFTs in a grid, artwork and official names (hash-checked by the site). The last inventory is kept in
 // extension storage and shown at once (labelled "Last saved inventory") while a refresh runs.
 let artOn = true; chrome.storage.local.get('artwork').then(r => { artOn = r.artwork !== 'off'; }); // unset = on
+// Privacy level (owner decision 8 Dec 2026): Fast (unset, as before) or Private. Private keeps token, NFT and picture
+// lookups off, so our node only sees the address whose balance is shown. Chosen once after the first wallet, or in Settings.
+let level = 'fast'; chrome.storage.local.get('privacy_level').then(r => { level = r.privacy_level === 'private' ? 'private' : 'fast'; });
+const setPrivacyLevel = async v => { level = v === 'private' ? 'private' : 'fast'; await chrome.storage.local.set({ privacy_level: level }); };
 const setArt = async on => { artOn = on; await chrome.storage.local.set({ artwork: on ? 'on' : 'off' }); };
 const metaCache = new Map();
 // At most 6 artwork lookups at a time (one per distinct hash, cached for the session).
@@ -319,13 +340,16 @@ const meta = hash => { if (!/^[a-f0-9]{64}$/.test(hash || '')) return Promise.re
 const exact = m => (m == null || !/^\d{1,30}$/.test(String(m)) ? null : formatMicro(String(m)));
 function artBox(hash, label, cls = 'art') {
   const box = paint(h('div', { class: cls, 'aria-hidden': 'true' }, label), hash || label, 62);
-  if (artOn && !paranoidOn()) meta(hash).then(m => { if (!m?.image?.hash) return; const img = h('img', { alt: '', loading: 'lazy', decoding: 'async', src: `${base()}/api/nft/image?h=${m.image.hash}&w=${m.image.width}&ht=${m.image.height}&b=${m.image.bytes}` }); img.onerror = () => img.remove(); box.replaceChildren(img); });
+  if (artOn && level !== 'private' && !paranoidOn()) meta(hash).then(m => { if (!m?.image?.hash) return; const img = h('img', { alt: '', loading: 'lazy', decoding: 'async', src: `${base()}/api/nft/image?h=${m.image.hash}&w=${m.image.width}&ht=${m.image.height}&b=${m.image.bytes}` }); img.onerror = () => img.remove(); box.replaceChildren(img); });
   return box;
 }
 function nameEl(tag, hash, fallback) { const e = h(tag, {}, fallback); meta(hash).then(m => { if (m?.name) e.textContent = safeLabel(m.name); }); return e; } // fake-NOID and hidden-character marks, as on the website and phones
 const openNft = x => open(`${base()}/#NFTs/${x.collectionId}/${x.serial}`);
 async function tokensTab(a, body, only) {
   artOn = (await chrome.storage.local.get('artwork')).artwork !== 'off';
+  if ((await chrome.storage.local.get('privacy_level')).privacy_level === 'private') { level = 'private';
+    body.replaceChildren(h('div', { class: 'pi-off' }, h('b', {}, 'Private level'), h('p', { class: 'muted' }, 'Token and NFT lookups are off, so our node doesn\u2019t see this address for them. Switch to Fast in Settings → Network to show them.'),
+      h('button', { class: 'mini', type: 'button', onclick: () => { go('settings'); } }, 'Open Settings'))); return; }
   const key = 'holdings:' + a.address, saved = (await chrome.storage.local.get(key))[key];
   const draw = (r, savedAt) => {
     if (tab !== (only === 'nfts' ? 'nfts' : 'tokens')) return;
@@ -384,24 +408,69 @@ async function proofCheck(txid, out, b) {
     out.className = r.ok ? 'help pos' : 'help'; out.textContent = r.ok ? `Checked in this extension · ${r.confirmations} block${r.confirmations === 1 ? '' : 's'} on top; same headers from our node and the public node.` : 'Not checked: ' + r.reason;
   } catch { out.textContent = 'Not checked: the sources could not be reached right now.'; } finally { b.disabled = false; }
 }
-function fillActivity(a, body) {
-  if (!body || tab !== 'activity') return; body.replaceChildren();
-  const rows = a._history; if (!rows) { body.append(h('div', { class: 'skel' }), h('div', { class: 'skel' })); return; }
+// Compact history (14 Dec, iOS 99): chips, day groups, one line per row; a tap shows a short summary, the rest under Details.
+const ONE_ID = 'd39e112bd3b6fb5bc3d26e9a32676a888850d11de25c8390cd8b5a18e7de4eb8';
+let histChip = 'all', histOpen = null;
+async function fillActivity(a, body) {
+  if (!body || tab !== 'activity') return;
+  const rows = a._history; if (!rows) { body.replaceChildren(h('div', { class: 'skel' }), h('div', { class: 'skel' })); return; }
+  if (histFor !== a.address) { histFor = a.address; histShown = 5; histChip = 'all'; histOpen = null; }
+  const { journal = [] } = await chrome.storage.local.get('journal'), own = new Map(journal.filter(j => j.owner === a.address).map(j => [j.txid, j]));
+  const hk = 'holdings:' + a.address, held = (await chrome.storage.local.get(hk))[hk], metaOf = new Map(((held?.r || held)?.assets || []).map(t => [t.assetId, t.metadataHash]));
+  if (tab !== 'activity') return; body.replaceChildren();
   if (!rows.length) { body.append(h('p', { class: 'empty' }, 'No activity at this address yet.')); return; }
-  // The 5 most recent, then "Show more · N older" adds 20. Back to 5 when the account changes.
-  if (histFor !== a.address) { histFor = a.address; histShown = 5; }
-  const shownRows = rows.slice(0, histShown), older = rows.length - shownRows.length;
-  for (const r of shownRows) {
-    const net = BigInt(r.receivedMicro || 0) - BigInt(r.spentMicro || 0), inn = net >= 0n;
-    // A send shows what was sent; the network fee goes on its own line (iOS 41 #28). Only when the node reported the fee.
-    const fee = !inn && !r.coinbase && Number.isSafeInteger(r.feeMicro) && r.feeMicro >= 0 && BigInt(r.feeMicro) <= -net ? BigInt(r.feeMicro) : null, shown = inn ? net : fee !== null ? -net - fee : -net;
-    body.append(h('button', { class: 'txrow', type: 'button', onclick: () => open(`${base()}/#Explorer/tx/${r.txid}`) },
-      h('span', { class: 'txic ' + (inn ? 'in' : 'out'), 'aria-hidden': 'true' }, svgPath(inn ? ICONS.receive : ICONS.send)),
-      h('div', { class: 'mid' }, h('b', {}, r.coinbase ? 'Mining reward' : inn ? 'Received' : 'Sent'), h('span', { class: 'mono' }, `Block #${Number(r.height).toLocaleString()} · ${r.confirmations >= 18 ? 'final' : (r.confirmations ?? 0) + '/18'}`)),
-      h('div', { class: 'right' }, h('b', { class: inn ? 'pos' : 'neg' }, (inn ? '+' : '−') + formatMicro(shown.toString()) + ' NOID'), h('span', {}, inn ? r.txid.slice(0, 8) + '…' : fee !== null ? 'fee ' + formatMicro(fee.toString()) : 'with fee'))));
-    if (!inn && !r.coinbase && !paranoidOn()) { const out = h('span', { class: 'help', role: 'status' }), b = h('button', { class: 'link', type: 'button', onclick: () => proofCheck(r.txid, out, b) }, 'Check in this extension');
-      body.append(h('div', { class: 'txcheck' }, b, out)); }
-  }  if (older > 0) body.append(h('button', { class: 'more', type: 'button', id: 'tx-more', onclick: () => { histShown += 20; fillActivity(a, body); } }, `Show more · ${older.toLocaleString()} older`));
+  const tip = rows.reduce((m, r) => Math.max(m, Number.isSafeInteger(r.height) && Number.isSafeInteger(r.confirmations) ? r.height + r.confirmations - 1 : 0), 0);
+  const all = rows.map(r => CH.normalize(r, own.get(r.txid) || null));
+  // A buy's exact amount once it can be read from the verified balance (16 Dec, iOS 109): saved in the journal so it stays.
+  const fresh = held?.r && held.at && Date.now() - held.at < 10 * 60_000 ? held.r : null; let found = 0;
+  if (fresh) for (const r of all) { if (r.kind !== 'swap' || !r.swap || r.swap.gotVerified) continue;
+    const got = CH.exactBuy(r.swap, r, all, fresh); if (!got) continue;
+    Object.assign(r.swap, { got, gotVerified: true, gotFrom: 'balance' }); found++; }
+  if (found) { const { journal: jn = [] } = await chrome.storage.local.get('journal');
+    for (const j of jn) { const r = all.find(x => x.txid === j.txid && x.swap?.gotFrom === 'balance'); if (r && j.owner === a.address && !j.gotVerified) Object.assign(j, { got: r.swap.got, gotVerified: true, gotFrom: 'balance' }); }
+    await chrome.storage.local.set({ journal: jn }); }
+  const list = all.filter(r => CH.matches(r, histChip));
+  body.append(h('div', { class: 'chips', role: 'group', 'aria-label': 'Show' }, ...CH.CHIPS.map(([k, l]) => h('button', { type: 'button', class: 'chip' + (histChip === k ? ' on' : ''), 'aria-pressed': String(histChip === k), onclick: () => { histChip = k; histShown = 5; fillActivity(a, body); } }, l))));
+  if (!list.length) { body.append(h('p', { class: 'empty' }, 'Nothing here yet.')); return; }
+  const shown = list.slice(0, histShown), older = list.length - shown.length;
+  const tokName = (id, tag = 'span') => (!id ? h(tag, {}, 'NOID') : id === ONE_ID && !metaOf.get(id) ? h(tag, {}, 'ONE') : nameEl(tag, metaOf.get(id), id === ONE_ID ? 'ONE' : 'token'));
+  for (const [day, rs] of CH.groupByDay(shown)) {
+    body.append(h('div', { class: 'hday' }, day));
+    for (const r of rs) {
+      const t = CH.rowText(r), pill = CH.pillOf(r), open_ = histOpen === r.txid;
+      let title = h('b', {}, t.title), icon = h('span', { class: 'txic ' + (t.tone === 'in' ? 'in' : t.tone === 'out' ? 'out' : r.kind), 'aria-hidden': 'true' }, svgPath(r.kind === 'in' || r.kind === 'reward' ? ICONS.receive : r.kind === 'out' ? ICONS.send : ICONS.swap || ICONS.send));
+      if (r.kind === 'swap' && r.swap) { const s = r.swap; // exact amounts only (owner, 14 Dec)
+        title = s.got && s.gotVerified ? h('b', {}, CH.units(s.paid) + ' ', tokName(s.paidAsset), ' → ' + CH.units(s.got) + ' ', tokName(s.gotAsset)) : h('b', {}, s.paidAsset ? 'Selling ' : 'Buying ', tokName(s.paidAsset || s.gotAsset));
+        icon = h('span', { class: 'txic swap pair', 'aria-hidden': 'true' }, artBox(metaOf.get(s.paidAsset), s.paidAsset ? s.paidAsset.slice(0, 2).toUpperCase() : 'N', 'av'), artBox(metaOf.get(s.gotAsset), s.gotAsset ? s.gotAsset.slice(0, 2).toUpperCase() : 'N', 'av')); }
+      if (r.kind === 'stake') { const st = r.stake || {}; title = h('b', {}, 'Staked ' + (st.units ? CH.units(st.units) : '') + ' ', tokName(st.asset || ONE_ID));
+        icon = h('span', { class: 'txic stake', 'aria-hidden': 'true' }, artBox(metaOf.get(st.asset || ONE_ID), 'ON', 'av'), h('i', { class: 'lockb' }, '🔒')); }
+      body.append(h('button', { class: 'hrow' + (open_ ? ' open' : ''), type: 'button', 'aria-expanded': String(open_), onclick: () => { histOpen = open_ ? null : r.txid; fillActivity(a, body); } },
+        icon, h('div', { class: 'mid' }, title, h('span', {}, CH.timeOf(r.ts) || (r.height ? 'Block #' + r.height.toLocaleString() : ''))),
+        h('div', { class: 'right' }, t.amount ? h('b', { class: t.tone === 'in' ? 'pos' : '' }, t.amount) : null, pill ? h('span', { class: 'pill' + (r.failed ? ' bad' : '') }, pill) : null)));
+      if (open_) body.append(summary(r, tip, own.get(r.txid), tokName));
+    }
+  }
+  if (older > 0) body.append(h('button', { class: 'more', type: 'button', id: 'tx-more', onclick: () => { histShown += 20; fillActivity(a, body); } }, `Show more · ${older.toLocaleString()} older`));
+}
+function summary(r, tip, j, tokName) {
+  const box = h('div', { class: 'hsum' }), line = (k, ...v) => h('div', { class: 'kv' }, h('span', {}, k), h('b', {}, ...v));
+  if (r.kind === 'stake' && r.stake) box.append(line('Amount staked', CH.units(r.stake.units) + ' ', tokName(r.stake.asset || ONE_ID)));
+  if (r.kind === 'stake' && r.stake) { const st = r.stake, pr = CH.lockProgress(r.height, st.unlockHeight, tip), left = Number.isSafeInteger(st.unlockHeight) ? Math.max(0, st.unlockHeight - tip) : null;
+    box.append(line('Locked at', '#' + (r.height ?? 0).toLocaleString()), line('Unlocks', '#' + Number(st.unlockHeight).toLocaleString()));
+    if (pr !== null) { const bar = h('div', { class: 'lbar', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(Math.round(pr)) }, h('i')); bar.firstChild.style.width = pr.toFixed(1) + '%'; box.append(bar); }
+    if (left !== null) box.append(h('p', { class: 'help' }, left ? `About ${Math.max(1, Math.round(left / 2880))} day${Math.round(left / 2880) === 1 ? '' : 's'} left · ${left.toLocaleString()} blocks` : 'Unlocked: spendable again by itself.'));
+    box.append(line('Stays at', 'your wallet'), line('Early unlock', 'not possible')); }
+  else if (r.kind === 'swap' && r.swap) { const s = r.swap; box.append(line('Sent in trade', CH.units(s.paid) + ' ', tokName(s.paidAsset)), s.got && s.gotVerified ? line('Received', CH.units(s.got) + ' ', tokName(s.gotAsset)) : line('Received', 'Not yet verified'));
+    if (s.got && s.gotVerified && s.gotFrom === 'balance') box.append(line('Status', 'Completed · from your verified balance')); }
+  else if (r.kind === 'out') box.append(line('Sent', CH.units(r.sent ?? -r.net) + ' NOID'));
+  else if (r.kind === 'in' || r.kind === 'reward') box.append(line('Received', CH.units(r.net) + ' NOID'));
+  // No "Asked by" line in history (owner, 15 Dec): the requesting site is shown on the approval window only. The journal keeps it.
+  const det = h('details', { class: 'hdet' }, h('summary', {}, 'Details'),
+    line('Transaction', h('span', { class: 'mono' }, r.txid.slice(0, 16) + '…')), line('Block', r.height ? '#' + r.height.toLocaleString() + (r.conf !== null ? ` · ${r.conf >= CH.FINAL ? 'final' : r.conf + ' of ' + CH.FINAL}` : '') : '—'),
+    r.fee !== null && r.kind !== 'in' && r.kind !== 'reward' ? line('Network fee', CH.units(r.fee) + ' NOID') : null,
+    h('button', { class: 'link', type: 'button', onclick: () => open(`${base()}/#Explorer/tx/${r.txid}`) }, 'Open in the explorer'));
+  if (r.kind !== 'in' && r.kind !== 'reward' && !paranoidOn()) { const out = h('span', { class: 'help', role: 'status' }), b = h('button', { class: 'link', type: 'button', onclick: () => proofCheck(r.txid, out, b) }, 'Check in this extension'); det.append(h('div', { class: 'txcheck' }, b, out)); }
+  box.append(det); return box;
 }
 function receiveTab(a, body) {
   const status = h('p', { class: 'muted', role: 'status' }, 'Share this address to receive NOID, tokens or NFTs.');
@@ -413,11 +482,24 @@ function sendTab(a, body) {
   const to = h('input', { id: 'to', placeholder: 'o1…', autocomplete: 'off', spellcheck: 'false', 'aria-describedby': 'send-err', value: sendState?.to || '' });
   const amt = h('input', { id: 'amount', placeholder: '0.00', inputmode: 'decimal', autocomplete: 'off', value: sendState?.amount || '' });
   const usd = h('span', { class: 'help', id: 'amt-usd' }, ' ');
-  amt.oninput = () => { const m = amt.value.trim(); usd.textContent = /^\d{1,14}(\.\d{1,6})?$/.test(m) ? usdText((BigInt(m.split('.')[0]) * MICRO + BigInt((m.split('.')[1] || '').padEnd(6, '0'))).toString()) : ' '; };
-  const max = h('button', { class: 'mini', type: 'button', onclick: () => { const b = window.__balance; if (!/^\d+$/.test(String(b ?? ''))) return; const v = BigInt(b) - 1000n; if (v <= 0n) return; amt.value = formatMicro(v.toString()).replace(/,/g, ''); amt.oninput(); } }, 'Max');
+  // NOID / USD switch (owner, 15 Dec): in USD the dollars are converted at the live price into the NOID amount
+  // (amt, kept up to date and hidden). NOID is always what is reviewed, signed and sent.
+  const usdIn = h('input', { id: 'amount-usd', placeholder: '0.00', inputmode: 'decimal', autocomplete: 'off', 'aria-label': 'Amount in USD', 'aria-describedby': 'amt-usd', hidden: '' });
+  let unit = 'NOID';
+  usdIn.oninput = () => { const p = lastPrice(); if (!p) { amt.value = ''; usd.textContent = 'No USD price right now: switch to NOID'; return; } const n = noidFromUsd(usdIn.value, p.usd);
+    if (n === null) { amt.value = ''; usd.textContent = usdIn.value.trim() ? 'Enter dollars and cents, like 15 or 15.50' : ' '; return; }
+    amt.value = n; usd.textContent = `= ${n} NOID at $${Number(p.usd).toPrecision(4)} per NOID · NOID is what is sent`; };
+  const unitBtn = u => h('button', { type: 'button', role: 'radio', 'data-su': u, class: u === 'NOID' ? 'on' : '', 'aria-checked': String(u === 'NOID'), onclick: () => setUnit(u) }, u);
+  const sw = h('span', { class: 'units', role: 'radiogroup', 'aria-label': 'Type the amount in' }, unitBtn('NOID'), unitBtn('USD'));
+  const lbl = h('label', { for: 'amount' }, 'Amount · NOID');
+  function setUnit(u) { unit = u; sw.querySelectorAll('button').forEach(b => { const on = b.dataset.su === u; b.classList.toggle('on', on); b.setAttribute('aria-checked', String(on)); });
+    amt.hidden = u === 'USD'; usdIn.hidden = u !== 'USD'; lbl.htmlFor = u === 'USD' ? 'amount-usd' : 'amount'; lbl.textContent = u === 'USD' ? 'Amount · USD' : 'Amount · NOID';
+    (u === 'USD' ? usdIn : amt).focus(); if (u === 'USD') usdIn.oninput(); else amt.oninput(); }
+  amt.oninput = () => { const m = amt.value.trim(); { const p = lastPrice(), u = p ? usdOfNoid(m, p.usd) : null; if (unit === 'NOID') usdIn.value = u === null || u === '<0.01' ? '' : u; } usd.textContent = /^\d{1,14}(\.\d{1,6})?$/.test(m) ? usdText((BigInt(m.split('.')[0]) * MICRO + BigInt((m.split('.')[1] || '').padEnd(6, '0'))).toString()) : ' '; };
+  const max = h('button', { class: 'mini', type: 'button', onclick: () => { const b = window.__balance; if (!/^\d+$/.test(String(b ?? ''))) return; const v = BigInt(b) - 1000n; if (v <= 0n) return; if (unit === 'USD') setUnit('NOID'); amt.value = formatMicro(v.toString()).replace(/,/g, ''); amt.oninput(); } }, 'Max');
   const err = h('p', { class: 'err', id: 'send-err', role: 'alert' });
   body.append(h('p', { class: 'muted' }, a.source === 'vault' ? 'Check the address and amount. You review everything before your PIN.' : 'You check the address and amount, then confirm with your PIN in your Parano1d World wallet. The extension never holds keys for linked wallets.'),
-    h('div', { class: 'field' }, h('label', { for: 'to' }, 'Recipient address'), to), h('div', { class: 'field' }, h('label', { for: 'amount' }, 'Amount · NOID'), h('div', { class: 'amt' }, amt, max), usd), err,
+    h('div', { class: 'field' }, h('label', { for: 'to' }, 'Recipient address'), to), h('div', { class: 'field' }, lbl, h('div', { class: 'amt' }, amt, usdIn, sw, max), usd), err,
     h('div', { class: 'row' }, h('button', { class: 'primary', id: 'send', onclick: () => {
       const t = to.value.trim().toLowerCase(), m = amt.value.trim();
       if (/^[0-9a-f]{64}$/i.test(t.replace(/\s/g, '')) || t.split(/\s+/).length >= 12) { to.value = ''; err.textContent = 'That looks like a secret key. It was cleared. Never paste secrets.'; return; }
@@ -451,10 +533,20 @@ function sendReview(a, body) {
   body.append(h('div', { class: 'review' }, h('div', { class: 'label' }, 'Review payment'),
     line('From', a.nickname + ' · ' + shortAddr(a.address)), h('div', { class: 'kv col' }, h('span', {}, 'To'), highlight(to)),
     line('Amount', formatMicro(micro) + ' NOID'), h('div', { class: 'kv' }, h('span', {}, ''), h('span', { class: 'help', 'data-usd-micro': micro }, usdText(micro))),
-    line('Network fee', formatMicro(fee) + ' NOID (fee floor)'), line('Total', formatMicro(total) + ' NOID', 'big')),
+    line('Network fee', 'from ' + formatMicro(fee) + ' NOID'), line('Total', 'from ' + formatMicro(total) + ' NOID', 'big'), h('p', { class: 'help' }, 'The exact fee is set by the network and shown before you approve.')),
     ...safetyNotes(a, to, micro),
-    h('div', { class: 'gate', role: 'note' }, h('b', {}, 'Sign in your website wallet.'), ' It opens with this payment filled in: our node prepares it, you check the exact fee and approve with your PIN, and it is signed in your browser and sent.'),
-    h('div', { class: 'row' }, h('button', { class: 'primary', id: 'send-site', onclick: () => open(`${base()}/#Send?to=${encodeURIComponent(to)}&amount=${encodeURIComponent(amount)}`) }, 'Sign & send in website wallet')),
+    ...(vaultWallets.some(w => w.addresses?.[0]?.address === a.address) ? [
+      // Signed here (owner, 14 Dec): our node prepares it, this wallet's engine checks the exact recipient, amount and
+      // fee, the PIN approves it, and the key never leaves this computer. Same steps as trades in the approval window.
+      h('div', { class: 'gate', role: 'note' }, h('b', {}, 'Sign here.'), ' Our node prepares the payment, this wallet checks the exact recipient, amount and fee, and you approve with your PIN. Your key never leaves this computer.'),
+      h('div', { class: 'row' }, h('button', { class: 'primary', id: 'send-site', onclick: async e => { e.target.disabled = true; const st_ = document.getElementById('send-st');
+        const r = await chrome.runtime.sendMessage({ type: 'p1w-own-pay', owner: a.address, to, amount }).catch(() => null);
+        if (st_) { st_.textContent = r?.ok ? 'Opened the signing window. Finish there.' : (r?.error || 'The signing window could not open.'); st_.className = r?.ok ? 'help' : 'warn'; }
+        if (!r?.ok) e.target.disabled = false; } }, 'Review & sign')),
+      h('p', { class: 'help', id: 'send-st', role: 'status' }),
+      h('button', { class: 'linkbtn', onclick: () => open(`${base()}/#Send?to=${encodeURIComponent(to)}&amount=${encodeURIComponent(amount)}`) }, 'Use the website wallet instead')] : [
+      h('div', { class: 'gate', role: 'note' }, h('b', {}, 'Sign in your website wallet.'), ' This wallet\'s key isn\'t in this extension. The website wallet opens with this payment filled in: our node prepares it, you check the exact fee and approve with your PIN, and it is signed in your browser and sent.'),
+      h('div', { class: 'row' }, h('button', { class: 'primary', id: 'send-site', onclick: () => open(`${base()}/#Send?to=${encodeURIComponent(to)}&amount=${encodeURIComponent(amount)}`) }, 'Sign & send in website wallet'))]),
     h('button', { class: 'linkbtn', onclick: () => { sendState = { to, amount }; render(); } }, '← Edit'));
 }
 // Large-payment pause for trades approved in this extension (off by default; NOID payments are signed in the website
@@ -586,7 +678,9 @@ function settingsView() {
     onclick: () => { setTheme(k); document.querySelectorAll('.st-look').forEach(b => b.setAttribute('aria-checked', String(b.dataset.themeChoice === k))); } }, sIc(i), h('span', { class: 'st-txt' }, h('b', {}, l), h('small', {}, d)), h('span', { class: 'st-check', 'aria-hidden': 'true' }, '✓'))))];
   if (page === 'nfts') return [...head, ...sSec('Pictures', sSwitch('set-artwork', 'nfts', 'Show NFT and token artwork', 'Each image is checked against its on-chain metadata hash. On by default; turn it off here.', artOn, async () => { await setArt(!artOn); render(); }))];
   if (page === 'sites') return [...head, connectedSites()];
-  if (page === 'network') return [...head, ...sSec('Privacy', sRow('paranoid', 'Parano1d mode', 'Switch it at the top of Settings. On: only our node is used, no backup sites for prices or lookups.')),
+  if (page === 'network') return [...head, ...sSec('Privacy', sRow('shield', 'Privacy level: ' + (level === 'private' ? 'Private' : 'Fast'), level === 'private' ? 'Token, NFT and picture lookups are off. Our node sees an address only for its balance and payments.' : 'Tokens, NFTs and pictures load from our node. It sees your IP address and the addresses you look up.',
+      h('span', { class: 'st-ctl' }, ...['private', 'fast'].map(v => h('button', { class: 'mini' + (level === v ? ' primary' : ''), type: 'button', 'aria-pressed': String(level === v), onclick: async () => { await setPrivacyLevel(v); render(); } }, v === 'private' ? 'Private' : 'Fast')))),
+    sRow('paranoid', 'Parano1d mode', 'Switch it at the top of Settings. On: only our node is used, no backup sites for prices or lookups.')),
     ...sSec('Website wallet', sRow('link', st.site ? 'Linked to ' + new URL(st.site).host : 'Not linked', st.site ? `${st.accounts.length} public address${st.accounts.length === 1 ? '' : 'es'}. Linking sends this extension public addresses only.` : 'Linking sends this extension public addresses only.',
       h('button', { class: 'mini', onclick: () => open(base() + '/#ExtensionLink') }, st.site ? 'Relink' : 'Link'))),
     ...sSec('Market order alerts', sRow('bell', st.alerts?.token ? (st.alerts.needs ? `${st.alerts.needs} order${st.alerts.needs === 1 ? '' : 's'} need you` : 'On · nothing needs you') : 'Off', st.alerts?.token ? 'New orders, replies, shipping and delivery. Checked every 5 minutes with a read-only key.' : 'Turn on from the market account page on the website: Send alerts to the Chrome extension.',

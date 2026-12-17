@@ -1,4 +1,4 @@
-// NOID/USD price, same order as every Parano1d app (plans/price-feed.md):
+// NOID/USD price, same order as every Parano1d app:
 // 1. our node feed  2. CoinPaprika, then NOID Scan (server-side backup; never in Paranoid mode)
 // 3. the last saved price for up to 30 minutes  4. nothing. A price is never made up.
 
@@ -50,4 +50,4 @@ export const usd = (noid, p = lastPrice()) => { if (!p || !Number.isFinite(+noid
 /** Refresh every 60 s and call `fn` with each result; returns an unsubscribe. */
 // The Desktop Wallet's privacy level can turn live prices off (setPriceGate from main.js); elsewhere always on.
 let gate = () => true; export const setPriceGate = f => { gate = typeof f === 'function' ? f : () => true; };
-export function watchPrice(fn, opts) { if (!gate()) { try { fn(null); } catch {} return () => {}; } listeners.add(fn); if (current) fn(current); if (!timer) { getPrice(opts); timer = setInterval(() => getPrice(opts), 60_000); } return () => { listeners.delete(fn); if (!listeners.size) { clearInterval(timer); timer = null; } }; }
+export function watchPrice(fn, opts) { if (!gate()) { try { fn(null); } catch {} return () => {}; } listeners.add(fn); if (current) fn(current); if (!timer) { getPrice(opts); timer = setInterval(() => { if (typeof document === 'undefined' || !document.hidden) getPrice(opts); }, 20_000); } return () => { listeners.delete(fn); if (!listeners.size) { clearInterval(timer); timer = null; } }; }

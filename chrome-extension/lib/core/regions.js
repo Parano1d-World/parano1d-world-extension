@@ -1,4 +1,4 @@
-// Banned regions (owner, 6 Dec 2026; plans/decision-dex-only-our-site-1206.md). The same lists as deploy/regions.json
+// Banned regions (6 Dec 2026). The same lists as deploy/regions.json
 // (a test checks they are equal). A = sanctioned: nothing works. B = crypto trading banned locally: no trading or trade
 // signing. Nothing about anyone's country is stored, logged or looked up: the website uses the country Cloudflare
 // attaches to the request; the Desktop Wallet and extension use only the computer's own region setting.
